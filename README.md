@@ -390,5 +390,3 @@ Sisa isi `.qp_cache` boleh dihapus; akan dibuat ulang.
 - Saham IDX dari Yahoo tertunda ±10–15 menit; chart live hanya untuk melihat.
 - Fundamental, berita, dan tren berita tidak bisa diuji historis dengan data gratis — konteks, bukan sinyal.
 - Hasil crypto kemungkinan terlalu bagus (koin mati tidak ada di data; periode uji cenderung naik).
-#   q u a n t - p u l s e  
- 
