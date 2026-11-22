@@ -1,0 +1,24 @@
+# QuantPulse — design system (lihat ui_theme.py untuk token lengkap)
+[theme]
+base = "dark"
+primaryColor = "#4b8dfa"
+backgroundColor = "#0e1014"
+secondaryBackgroundColor = "#161a20"
+textColor = "#e7e9ec"
+borderColor = "#272d36"
+font = "sans serif"
+baseRadius = "medium"
+showWidgetBorder = true
+
+[theme.sidebar]
+backgroundColor = "#111419"
+secondaryBackgroundColor = "#1d222a"
+
+[client]
+toolbarMode = "minimal"
+
+[server]
+runOnSave = false
+
+[browser]
+gatherUsageStats = false

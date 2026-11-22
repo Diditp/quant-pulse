@@ -1,0 +1,23 @@
+# =============================================================================
+# QuantPulse — Multi-Asset Probability Screener
+# Python yang didukung: 3.12 – 3.13
+#   (pandas-ta >= 0.4 mensyaratkan Python >= 3.12; numba 0.61.x belum mendukung 3.14)
+# =============================================================================
+
+# --- UI / Dashboard ---
+streamlit>=1.55,<2.0   # tab malas (st.tabs on_change), width="stretch", st.dataframe on_select, column pinned
+plotly>=5.24,<8.0
+
+# --- Data Market ---
+yfinance>=0.2.54
+ccxt>=4.4,<5.0
+requests>=2.32,<3.0
+
+# --- Data Processing & Indikator Teknikal ---
+# Batas atas numpy & pandas menjaga kompatibilitas dengan numba 0.61.2 (dependency pandas-ta).
+numpy>=2.2.6,<2.3
+pandas>=2.3.2,<3.0
+pandas-ta>=0.4.67b0
+
+# --- IPO: baca prospektus ringkas (PDF) ---
+pypdf>=4.0
