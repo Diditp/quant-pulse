@@ -185,6 +185,13 @@ def backdoor_marks(titles: List[str]) -> List[str]:
 # Uji Edge Lab 2026-12-07 (SMALLCAP): saham kecil ≥50% dari puncak justru sedikit tertinggal (AR −0,5%/20 hari,
 # di atas median 46%, CI memuat 0) → tag tetap tampil sebagai info, tapi TIDAK menambah poin riset.
 DD_TAG = "📉 ≥50% dari puncak (uji: tidak terbukti)"
+# Uji Edge Lab 2026-12-07 (SMALLQ): Skor Kekuatan dilatih di 204 saham kecil likuid → LOLOS & LAYAK (IC 0,048,
+# CI 0,004..0,091, 5/5 periode, Q5 +2,6%/20 hari, net 0,8% +1,8%, di atas median 53,5% vs Q1 46,9%) — uji pertama.
+SMALLQ_TAG = "📈 Skor Kekuatan Q5 saham kecil (teruji)"
+# TVL & momentum 30 hari & ≥80% di bawah puncak (TVL / CRYPTOMOM, 2026-12-07): tidak terbukti → 0 poin.
+TVL_TAG = "🏦 TVL naik (uji: tidak terbukti)"
+MOM_TAG = "🔥 momentum 30h (uji: tidak terbukti)"
+ATH_TAG = "📉 ≥80% dari ATH (uji: tidak terbukti)"
 # Uji Edge Lab 2026-12-07 (CRYPTOFEES): koin dengan fees 30 hari naik ≥ 20% tidak mengalahkan koin lain
 # (AR −0,2%/20 hari, di atas median 48,7%, 55 koin, 56 tanggal) → tampil sebagai info, 0 poin.
 FEES_TAG = "💰 fees naik (uji: tidak terbukti)"
@@ -268,6 +275,7 @@ def run_idx(params: Optional[Dict[str, float]] = None, progress: ProgressFn = No
                 sc = score_fn(t, df)
                 if sc:
                     item["q"], item["pct"] = sc["quintile"], sc["pct"]
+                    item["q_src"] = sc.get("src", "big")
         except Exception as exc:  # noqa: BLE001
             logger.info("%s histori gagal: %s", t, exc)
         keep = ("MNA", "RIGHTS", "PRIVATE", "INSIDER", "TENDER", "BUYBACK", "UMA")
@@ -300,7 +308,10 @@ def run_idx(params: Optional[Dict[str, float]] = None, progress: ProgressFn = No
             item["tags"].append(f"🚪 jejak backdoor {len(item['backdoor'])}/5")
         if (item["news_n"] or 0) >= NEWS_BUSY:
             item["tags"].append("📰 ramai diberitakan")
-        if item["q"] and item["q"] >= 4:
+        if item.get("q_src") == "small":
+            if item["q"] == 5:
+                item["tags"].append(SMALLQ_TAG)
+        elif item["q"] and item["q"] >= 4:
             item["tags"].append("📈 momentum")
         item["tags"] += vol_tags(item.get("vol"))
         item["foreign"] = idx_flow.foreign_accumulation(flow, r.code)
@@ -412,7 +423,7 @@ def crypto_tags(it: Dict[str, Any]) -> List[str]:
     if it.get("fees_trend") is not None and it["fees_trend"] >= 20 and (it.get("fees_30d") or 0) >= 1e5:
         tags.append(FEES_TAG)
     if (it.get("tvl") or 0) >= TVL_MIN and (it.get("tvl_chg7") or 0) >= TVL_UP:
-        tags.append("🏦 TVL naik")
+        tags.append(TVL_TAG)
     fund, oi = it.get("funding"), it.get("oi_chg7")
     if fund is not None and oi is not None and oi >= OI_UP and fund <= FUND_SHORT:
         tags.append(SQUEEZE_TAG)
@@ -420,9 +431,9 @@ def crypto_tags(it: Dict[str, Any]) -> List[str]:
         tags.append("📰 ramai diberitakan")
     tags += vol_tags(it.get("vol"))
     if (it.get("chg_30d") or 0) >= 30:
-        tags.append("🔥 momentum 30h")
+        tags.append(MOM_TAG)
     if (it.get("ath_dd") or 0) <= -80:
-        tags.append("📉 ≥80% dari ATH")
+        tags.append(ATH_TAG)
     if (it.get("fdv_mc") or 0) >= 2:
         tags.append("⚠️ FDV ≥ 2× MC (unlock)")
     if fund is not None and oi is not None and oi >= OI_UP and fund >= FUND_LONG:

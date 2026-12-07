@@ -727,6 +727,18 @@ def _cached_v2(asset_class: str, stamp: str, nonce: int) -> Optional[Any]:
     return sm.live_v2_scores(asset_class)
 
 
+def load_small_live() -> Optional[Any]:
+    """Skor Kekuatan model saham kecil (kunci IDXS, dari edge_lab SMALLQ bila LAYAK). None bila belum ada."""
+    stamp = _v2_model_stamp("IDXS")
+    if not stamp:
+        return None
+    try:
+        with st.spinner("Menghitung Skor Kekuatan saham kecil…"):
+            return _cached_v2("IDXS", stamp, st.session_state.nonce)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def load_v2_live() -> Dict[str, Any]:
     """Skor Kekuatan terbaru per kelas aset yang modelnya LOLOS ({kelas: LiveV2}). Cache 1 jam; tidak raise."""
     out: Dict[str, Any] = {}
@@ -903,13 +915,17 @@ TAG_EXPLAIN = (
     ("⚠️ buyback", "Sedang buyback. Uji event study: saham buyback cenderung tertinggal sesudahnya."),
     ("💰 fees naik", "Pendapatan protokol (fees) 30 hari naik ≥ 20% vs 30 hari sebelumnya → produknya makin dipakai. "
                     "Sudah diuji (Des 2026, 55 koin): TIDAK terbukti naik lebih tinggi dari koin lain — 0 poin."),
-    ("🏦 TVL naik", "Dana yang dikunci di protokol naik ≥ 15% dalam 7 hari → uang masuk ke ekosistemnya."),
+    ("🏦 TVL naik", "Dana yang dikunci di protokol naik ≥ 15% dalam 7 hari. Sudah diuji (Des 2026, 16 token): TIDAK "
+                   "terbukti naik lebih tinggi dari koin lain — 0 poin."),
+    ("📈 Skor Kekuatan Q5 saham kecil", "Peringkat Skor Kekuatan 20% teratas memakai model yang dilatih khusus di 204 "
+                                       "saham kecil likuid. Teruji (Des 2026, uji pertama): Q5 rata-rata +2,6% per 20 hari "
+                                       "(+1,8% setelah biaya 0,8%), di atas median 53,5% vs Q1 46,9%."),
     ("🧨 short berjejal", "Funding negatif (yang short membayar) dan open interest naik ≥ 20% dalam 7 hari = banyak posisi "
                          "jual baru. Sudah diuji dua periode: squeeze TIDAK terbukti, dan arahnya tidak konsisten — 2024–2026 "
                          "tertinggal (20 hari −5,0% vs koin lain), 2021–2023 malah unggul (+3,8%). Tidak bisa dipakai ke arah "
                          "mana pun — 0 poin."),
-    ("🔥 momentum 30h", "Harga naik ≥ 30% dalam 30 hari."),
-    ("📉 ≥80% dari ATH", "Harga ≤ 20% dari puncak sepanjang masa (belum teruji)."),
+    ("🔥 momentum 30h", "Harga naik ≥ 30% dalam 30 hari. Sudah diuji (Des 2026, 88 koin): TIDAK terbukti — 0 poin."),
+    ("📉 ≥80% dari ATH", "Harga ≤ 20% dari puncak. Sudah diuji (Des 2026): TIDAK terbukti — 0 poin."),
     ("⚠️ FDV", "Valuasi penuh ≥ 2× market cap → masih banyak token yang akan dilepas (unlock) ke pasar."),
     ("⚠️ long berjejal", "Funding tinggi + open interest naik → terlalu banyak posisi beli, rawan dijatuhkan."),
 )
@@ -3492,7 +3508,8 @@ def render_edge_lab() -> None:
             "venv\\Scripts\\python.exe edge_lab.py MENU   (GOLDCOT · CRYPTOFEES · SMALLCAP)\n"
             "venv\\Scripts\\python.exe edge_lab.py NEXT   (FOREIGN · VOLCONF IDX CRYPTO)\n"
             "venv\\Scripts\\python.exe edge_lab.py SQUEEZE   (🧨 short squeeze crypto)\n"
-            "venv\\Scripts\\python.exe edge_lab.py SQUEEZE-OOS   (konfirmasi 'tertinggal' 2021–2023)", language="text")
+            "venv\\Scripts\\python.exe edge_lab.py SQUEEZE-OOS   (konfirmasi 'tertinggal' 2021–2023)\n"
+            "venv\\Scripts\\python.exe edge_lab.py SUBMENU   (SMALLQ · TVL · CRYPTOMOM)", language="text")
     data = edge_lab.load_saved()
     lines = edge_lab._summary_lines(data)
     if not lines:
@@ -5647,8 +5664,12 @@ def page_radar(which: str = "IDX") -> None:
             hi = c3.number_input("Market cap maks. (Rp triliun)", 0.5, 50.0, radar.IDX_DEFAULT["mcap_max_t"], 0.5)
         if st.button("Jalankan radar saham kecil (±2–4 menit)", key="radar_idx_go", icon=":material/radar:"):
             bar = st.progress(0.0, text="Mengambil ringkasan perdagangan BEI…")
+            small = load_small_live()
             v2 = load_v2_live().get("IDX")
-            score_fn = (lambda t, df: sm.score_custom(v2, t, df)) if v2 is not None else None
+            if small is not None:      # model khusus saham kecil (teruji, SMALLQ) — lebih tepat dari model saham besar
+                score_fn = lambda t, df: ({**sc, "src": "small"} if (sc := sm.score_custom(small, t, df)) else None)  # noqa: E731
+            else:
+                score_fn = (lambda t, df: sm.score_custom(v2, t, df)) if v2 is not None else None
             try:
                 radar.run_idx({"min_value_bn": pv, "mcap_min_t": lo, "mcap_max_t": hi}, score_fn=score_fn,
                               progress=lambda i, n, t: bar.progress(i / max(n, 1), text=f"Memeriksa {t} ({i}/{n})…"))
@@ -5676,7 +5697,7 @@ def page_radar(which: str = "IDX") -> None:
                               "act": ("send", "IDX", f"{r['code']}.JK")})
             render_top_cards("5 teratas untuk diriset dulu",
                              "Poin riset = tag positif yang belum gagal uji (⚡ aksi korporasi, 🚪 backdoor, 📰 ramai diberitakan, "
-                             "📈 momentum) − tag ⚠️. Sudah diuji & tidak terbukti → 0 poin: 📉 ≥50% dari puncak, 🌏 asing akumulasi, "
+                             "📈 Skor Kekuatan Q5 saham kecil — satu-satunya tag yang TERUJI) − tag ⚠️. Sudah diuji & tidak terbukti → 0 poin: 📉 ≥50% dari puncak, 🌏 asing akumulasi, "
                              "📊/• volume naik. Cara mempercepat riset Anda, <b>bukan daftar beli</b>.",
                              "no", items, "radar_idx")
             for r in [x for x in res["rows"] if radar.research_points(x) > 0][:5]:
@@ -5715,7 +5736,8 @@ def page_radar(which: str = "IDX") -> None:
                          icon=":material/fact_check:"):
                 _radar_send("IDX", sel)
             st.caption("Pilih baris (maks. 6) lalu tekan Analisa → laporan lengkap: keputusan, laporan BEI, dilusi, dividen, "
-                       "berita. Skor Kekuatan saham kecil dihitung relatif terhadap 104 saham besar.")
+                       "berita. Skor Kekuatan memakai model khusus saham kecil bila sudah dilatih (edge_lab SMALLQ, teruji); "
+                       "bila belum, dibandingkan dengan 104 saham besar (belum teruji untuk saham kecil).")
         else:
             st.markdown('<div class="qp-empty">Tekan <b>Jalankan radar</b>.</div>', unsafe_allow_html=True)
     if which == "CRYPTO":
@@ -5749,9 +5771,8 @@ def page_radar(which: str = "IDX") -> None:
                               "big": f"{radar.research_points(r)}", "big_sub": "poin riset", "why": why,
                               "act": ("send", "CRYPTO", f"{r['symbol']}/USDT")})
             render_top_cards("5 teratas untuk diriset dulu",
-                             "Poin riset = tag positif (🏦 TVL naik, 📰 ramai diberitakan, "
-                             "🔥 momentum, 📉 jauh dari ATH) − tag ⚠️ (FDV tinggi = unlock masih banyak, long berjejal). 💰 fees naik sudah diuji: "
-                             "tidak terbukti → 0 poin, begitu juga 📊 volume naik & 🧨 short berjejal (dua periode, arah tidak konsisten). Lanjutkan di Bedah koin. <b>Bukan daftar beli</b>.", "no", items, "radar_cr")
+                             "Poin riset = tag positif yang belum gagal uji (📰 ramai diberitakan) − tag ⚠️ (FDV tinggi = unlock masih banyak, long berjejal). 💰 fees naik sudah diuji: "
+                             "tidak terbukti → 0 poin, begitu juga 🏦 TVL naik, 🔥 momentum 30h, 📉 jauh dari ATH, 📊 volume naik & 🧨 short berjejal. Lanjutkan di Bedah koin. <b>Bukan daftar beli</b>.", "no", items, "radar_cr")
             df = pd.DataFrame([{
                 "Koin": r["symbol"], "Nama": str(r["name"])[:24], "Tag": " ".join(r["tags"]) or "—",
                 "Peringkat": r.get("rank"), "Market cap (US$ jt)": round(r["mcap_m"], 0),

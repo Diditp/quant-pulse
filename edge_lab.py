@@ -29,6 +29,7 @@ CLI (pakai python di venv):
     python edge_lab.py EXIT IDX CRYPTO
     python edge_lab.py INTRADAY                # unduh candle 4 jam data.binance.vision (sekali, lalu cache)
     python edge_lab.py GOLDCOT | CRYPTOFEES | SMALLCAP
+    python edge_lab.py SUBMENU                 # batch submenu: SMALLQ + TVL + CRYPTOMOM (atau satu-satu)
     python edge_lab.py SQUEEZE                 # 🧨 short squeeze crypto (arsip futures data.binance.vision)
     python edge_lab.py SQUEEZE-OOS             # konfirmasi arah tertinggal di 2021–2023 (data belum dipakai)
     python edge_lab.py NEXT                    # batch berikutnya: FOREIGN + VOLCONF IDX CRYPTO (atau satu-satu)
@@ -85,7 +86,7 @@ def _save(key: str, result: Dict[str, Any]) -> None:
 
 def load_saved() -> Dict[str, Any]:
     """Hanya hasil horizon (hasil uji lain yang sudah gugur diabaikan bila masih ada di file lama)."""
-    keep = ("horizon_", "insider", "exit_", "intraday", "smallcap", "cryptofees", "goldcot", "foreign", "volconf_", "squeeze")   # squeeze_oos ikut (awalan sama)
+    keep = ("horizon_", "insider", "exit_", "intraday", "smallcap", "cryptofees", "goldcot", "foreign", "volconf_", "squeeze", "smallq", "tvl", "cryptomom")   # squeeze_oos ikut (awalan sama)
     return {k: v for k, v in _read().items() if k.startswith(keep)}
 
 
@@ -1261,6 +1262,231 @@ def run_squeeze(progress: ProgressFn = None, bases: Optional[Sequence[str]] = No
 
 
 
+# =============================================================================
+# 8. BATCH SUBMENU (pra-registrasi 2026-12-07) — SMALLQ · TVL · CRYPTOMOM
+# =============================================================================
+# G. SMALLQ   (Radar saham kecil, tag 📈 momentum) — apakah metode Skor Kekuatan juga bekerja di saham kecil?
+#    Universe : saham BEI di luar 104 besar yang LIKUID di awal datanya: median nilai transaksi 500 bar pertama
+#               ≥ Rp1 M/hari (tanpa melihat masa depan). Pipeline Skor Kekuatan yang sama (16 fitur, walk-forward),
+#               dilatih & diuji di saham kecil itu sendiri, pegang 20 hari.
+#    LAYAK    : verdict LOLOS (IC ≥ 0,03, CI90 bawah > 0, ≥ 4/5 periode, Q5 > Q1) DAN Q5 − biaya 0,8% (spread saham
+#               kecil lebih lebar dari 0,4% saham besar) > 0.
+# H. TVL      (Radar crypto, tag 🏦 TVL naik) — TVL DefiLlama per token (gecko_id, dijumlah) ≥ US$10 jt DAN naik ≥ 15%
+#               dibanding 7 hari sebelumnya, tanggal sampel tiap 7 hari, masuk open H+2, pegang 20 hari (60 info).
+#               Universe = token top-500 CoinGecko dengan TVL & candle spot Binance. Syarat lintas-aset (CI90).
+# I. CRYPTOMOM (Radar crypto, tag 🔥 momentum 30h) — harga naik ≥ 30% dalam 30 hari, tanggal sampel tiap 7 hari,
+#               masuk open H+1, pegang 20 hari (60 info). Universe = 200 koin teratas (tanpa stable/wrapped) dengan
+#               candle spot Binance. Syarat lintas-aset (CI90). Info (tidak bisa lolos): 📉 ≥ 80% di bawah harga
+#               tertinggi yang tersedia di data (bukan ATH sejati — data ±3,5 tahun).
+
+SMALLQ_COST = 0.8
+SMALLQ_KEY = "IDXS"          # model Skor Kekuatan khusus saham kecil di score_v2.json
+TVL_MIN_USD, TVL_UP_PCT = 1e7, 0.15
+MOM_UP, ATH_DD = 0.30, 0.80
+LLAMA_PROTOCOL = "https://api.llama.fi/protocol/{slug}"
+
+
+def run_smallq(progress: ProgressFn = None, loader: Optional[Callable] = None,
+               tickers: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    loader = loader or bt.load_history
+    tickers = list(tickers or smallcap_universe())
+    frames: Dict[str, pd.DataFrame] = {}
+    for i, t in enumerate(tickers, 1):
+        if progress:
+            progress(i, len(tickers), t)
+        try:
+            df, _ = loader(t, "1d")
+        except Exception:  # noqa: BLE001
+            continue
+        if df is None or len(df) < sm.WARMUP_BARS + 300 or "Volume" not in df:
+            continue
+        head = df.iloc[:500]
+        if float((head["Close"] * head["Volume"]).median()) >= SMALL_MIN_VALUE:
+            frames[t] = df
+    extra = {"n_tickers": len(tickers), "n_liquid": len(frames), "cost_pct": SMALLQ_COST}
+    if len(frames) < 30:
+        res = {**extra, "verdict": SMALL, "layak": False, "note": "Saham kecil likuid terlalu sedikit."}
+        _save("smallq", res)
+        return res
+    rep = sm.run_score_model(list(frames), "1d", horizon=20, loader=lambda t, tf: (frames[t], "cache"),
+                             save=False, use_flow=False)
+    m = rep.summary.get("model", {}) if rep.summary else {}
+    cal = ((rep.model or {}).get("calibration") or {}).get("by_q", {})
+    q5 = m.get("q5")
+    net = (q5 - SMALLQ_COST) if q5 is not None else None
+    layak = m.get("verdict") == sm.VERDICT_PASS and (net or -1) > 0
+    res = {**extra, "verdict": m.get("verdict", SMALL), "layak": bool(layak), "mean_ic": m.get("mean_ic"),
+           "ci_lo": m.get("ci_lo"), "ci_hi": m.get("ci_hi"), "folds": f"{m.get('folds_pos', 0)}/{m.get('folds_valid', 0)}",
+           "q5": q5, "q1": m.get("q1"), "q5_net": round(net, 3) if net is not None else None,
+           "q5_beat": cal.get("5", {}).get("beat"), "q1_beat": cal.get("1", {}).get("beat"),
+           "n_dates": m.get("n_dates"), "oos": [rep.oos_start, rep.oos_end], "n_assets": rep.n_assets,
+           "rule": "Skor Kekuatan dilatih & diuji di saham kecil likuid (500 bar pertama ≥ Rp1 M/hari), 20 hari. LAYAK = "
+                   "LOLOS dan Q5 − 0,8% > 0."}
+    if layak and rep.model:
+        # Pra-registrasi: lolos → radar saham kecil memakai model Skor Kekuatan khusus saham kecil (kunci "IDXS|1d").
+        rep.key = f"{SMALLQ_KEY}|1d"
+        rep.model["universe"] = list(frames)
+        res["model_saved"] = bool(sm.save_report(rep))
+    _save("smallq", res)
+    return res
+
+
+def _llama_tvl(slug: str, get: Callable, max_age_d: float = 7.0) -> pd.Series:
+    path = EDGE_DIR / "llama_tvl" / f"{slug}.json"
+    data = None
+    try:
+        if time.time() - path.stat().st_mtime < max_age_d * 86400:
+            data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+    if data is None:
+        res = get(LLAMA_PROTOCOL.format(slug=slug)) or {}
+        data = [[int(r["date"]), float(r["totalLiquidityUSD"])] for r in (res.get("tvl") or [])
+                if isinstance(r, dict) and r.get("totalLiquidityUSD") is not None]
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+    if not data:
+        return pd.Series(dtype=float)
+    s_ = pd.Series([v for _, v in data], index=pd.to_datetime([t for t, _ in data], unit="s").normalize())
+    return s_[~s_.index.duplicated(keep="last")]
+
+
+def _top_coins(get: Callable, n: int = 500) -> List[Dict[str, Any]]:
+    import radar
+    rows = []
+    for page in range(1, (n + 249) // 250 + 1):
+        try:
+            rows += get(radar.CG_MARKETS, {"vs_currency": "usd", "order": "market_cap_desc", "per_page": 250,
+                                           "page": page}) or []
+        except Exception as exc:  # noqa: BLE001
+            logger.info("CoinGecko halaman %s gagal: %s", page, exc)
+    out = []
+    for r in rows[:n]:
+        sym = str(r.get("symbol", "")).upper()
+        if sym in radar.STABLE or radar.WRAPPED.search(str(r.get("name", ""))) or radar.WRAPPED.search(sym.lower()):
+            continue
+        out.append(r)
+    return out
+
+
+def _weekly_points(index: pd.DatetimeIndex, step: int = 7) -> pd.DatetimeIndex:
+    anchor = pd.Timestamp("2020-01-06")
+    first = index.min()
+    first = anchor + pd.Timedelta(days=step * int(np.ceil((first - anchor).days / step)))
+    return pd.date_range(first, index.max(), freq=f"{step}D")
+
+
+def run_tvl(progress: ProgressFn = None, get: Optional[Callable] = None,
+            price_fetch: Optional[Callable[[str], Optional[pd.DataFrame]]] = None,
+            listed: Optional[Callable[[str], bool]] = None,
+            protocols: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    import radar
+    import research
+    get = get or research._default_get
+    plain = _plain_get if get is research._default_get else get
+    price_fetch = price_fetch or (lambda b: fetch_intraday(b, "1d", 40))
+    listed = listed or _binance_listed
+    coins = _top_coins(get)
+    protocols = protocols if protocols is not None else (get(radar.LLAMA_PROTOCOLS) or [])
+    by_gid: Dict[str, List[str]] = {}
+    for p_ in protocols:
+        if p_.get("gecko_id") and p_.get("slug"):
+            by_gid.setdefault(p_["gecko_id"], []).append(p_["slug"])
+    cand = [(str(c.get("symbol", "")).upper(), by_gid[c["id"]]) for c in coins if c.get("id") in by_gid]
+    frames, T = {}, {}
+    drop = {"tidak di Binance spot": 0, "candle pendek": 0, "TVL kosong": 0}
+    for i, (sym, slugs) in enumerate(cand, 1):
+        if progress:
+            progress(i, len(cand), sym)
+        if sym in frames:
+            continue
+        if not listed(sym):
+            drop["tidak di Binance spot"] += 1
+            continue
+        px = price_fetch(sym)
+        if px is None or len(px) < 150:
+            drop["candle pendek"] += 1
+            continue
+        parts = []
+        for sl in slugs:
+            try:
+                s_ = _llama_tvl(sl, plain)
+                if len(s_):
+                    parts.append(s_)
+            except Exception:  # noqa: BLE001
+                pass
+        if not parts:
+            drop["TVL kosong"] += 1
+            continue
+        frames[sym], T[sym] = px, pd.concat(parts, axis=1).sum(axis=1, min_count=1)
+    extra = {"n_candidates": len(cand), "n_loaded": len(frames), "dropped": drop}
+    if len(frames) < 15:
+        res = {**extra, "verdict": SMALL, "note": f"Token dengan TVL + candle Binance terlalu sedikit · gugur {drop}"}
+        _save("tvl", res)
+        return res
+    O, C = _wide(frames, "Open"), _wide(frames, "Close")
+    O, C = O.where(O > 0), C.where(C > 0)
+    Tw = pd.DataFrame(T).reindex(O.index)
+    T7 = Tw.shift(7)
+    pts = _weekly_points(O.index).intersection(O.index)
+    univ = pd.DataFrame(False, index=O.index, columns=O.columns)
+    univ.loc[pts] = (Tw.loc[pts].notna() & T7.loc[pts].notna() & C.loc[pts].notna()).to_numpy()
+    sig = univ & (Tw >= TVL_MIN_USD) & (Tw >= T7 * (1 + TVL_UP_PCT))
+    rows = {f"h{h}": _xs_test(O, C, univ, sig, h, bt.DEFAULT_COST_PCT["CRYPTO"], entry_lag=2, step=1) for h in (20, 60)}
+    res = {**extra, "results": rows, "verdict": rows["h20"]["verdict"], "n_signal": int(sig.to_numpy().sum()),
+           "rule": "TVL ≥ US$10 jt & naik ≥ 15% vs 7 hari sebelumnya, tiap 7 hari, masuk H+2, utama 20 hari. Syarat "
+                   "lintas-aset (CI90)."}
+    _save("tvl", res)
+    return res
+
+
+def run_cryptomom(progress: ProgressFn = None, get: Optional[Callable] = None,
+                  price_fetch: Optional[Callable[[str], Optional[pd.DataFrame]]] = None,
+                  listed: Optional[Callable[[str], bool]] = None, bases: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    import research
+    get = get or research._default_get
+    price_fetch = price_fetch or (lambda b: fetch_intraday(b, "1d", 40))
+    listed = listed or _binance_listed
+    if bases is None:
+        bases = list(dict.fromkeys(str(c.get("symbol", "")).upper() for c in _top_coins(get, 220)))[:200]
+    frames = {}
+    drop = {"tidak di Binance spot": 0, "candle pendek": 0}
+    for i, b in enumerate(bases, 1):
+        if progress:
+            progress(i, len(bases), b)
+        if not listed(b):
+            drop["tidak di Binance spot"] += 1
+            continue
+        px = price_fetch(b)
+        if px is None or len(px) < 150:
+            drop["candle pendek"] += 1
+            continue
+        frames[b] = px
+    extra = {"n_coins": len(bases), "n_loaded": len(frames), "dropped": drop}
+    if len(frames) < 20:
+        res = {**extra, "verdict": SMALL, "note": f"Koin dengan candle Binance terlalu sedikit · gugur {drop}"}
+        _save("cryptomom", res)
+        return res
+    O, C = _wide(frames, "Open"), _wide(frames, "Close")
+    O, C = O.where(O > 0), C.where(C > 0)
+    pts = _weekly_points(O.index).intersection(O.index)
+    univ = pd.DataFrame(False, index=O.index, columns=O.columns)
+    univ.loc[pts] = (C.loc[pts].notna() & C.shift(30).loc[pts].notna()).to_numpy()
+    mom = univ & (C / C.shift(30) - 1 >= MOM_UP)
+    ath = univ & (C <= C.cummax() * (1 - ATH_DD))
+    rows = {f"h{h}": _xs_test(O, C, univ, mom, h, bt.DEFAULT_COST_PCT["CRYPTO"], entry_lag=1, step=1) for h in (20, 60)}
+    info = {f"h{h}": _xs_test(O, C, univ, ath, h, bt.DEFAULT_COST_PCT["CRYPTO"], entry_lag=1, step=1) for h in (20,)}
+    res = {**extra, "results": rows, "verdict": rows["h20"]["verdict"], "ath_info": info["h20"],
+           "rule": "Momentum = naik ≥ 30% dalam 30 hari, tiap 7 hari, masuk H+1, utama 20 hari. Syarat lintas-aset (CI90). "
+                   "≥ 80% di bawah puncak data = info saja."}
+    _save("cryptomom", res)
+    return res
+
+
+
 def _cli_progress(i: int, n: int, t: str) -> None:
     print(f"\r  {i}/{n} {t[:50]:<50}", end="", flush=True)
     if i >= n:
@@ -1326,6 +1552,29 @@ def _summary_lines(data: Dict[str, Any]) -> List[str]:
                          f"{v.get('mean_b')}% · selisih {v.get('diff')} (CI {v.get('ci_lo')}..{v.get('ci_hi')}) · "
                          f"{v.get('folds_pos')} · placebo p95 {v.get('placebo_p95')} · info jebakan (naik volume sepi) "
                          f"n {v.get('thin_n')} selisih {v.get('thin_diff')}")
+    sq_ = data.get("smallq")
+    if sq_:
+        lines.append(f"📈 SKOR KEKUATAN DI SAHAM KECIL ({sq_.get('n_liquid')} likuid dari {sq_.get('n_tickers')}): "
+                     f"{sq_.get('verdict')} · IC {sq_.get('mean_ic')} (CI {sq_.get('ci_lo')}..{sq_.get('ci_hi')}) periode "
+                     f"{sq_.get('folds')} · Q5 {sq_.get('q5')}% (net 0,8% {sq_.get('q5_net')}) · di atas median Q5 "
+                     f"{sq_.get('q5_beat')}% vs Q1 {sq_.get('q1_beat')}% → {'LAYAK' if sq_.get('layak') else 'tidak layak'}"
+                     + (" · model saham kecil TERSIMPAN (dipakai radar)" if sq_.get("model_saved") else "")
+                     + (f" · {sq_['note']}" if sq_.get("note") else ""))
+    for key_, title_ in (("tvl", "🏦 TVL NAIK (≥15%/7 hari, ≥ $10 jt)"), ("cryptomom", "🔥 MOMENTUM CRYPTO (≥30%/30 hari)")):
+        r0 = data.get(key_)
+        if not r0:
+            continue
+        lines.append(f"{title_}: {r0.get('verdict')} · dimuat {r0.get('n_loaded')}"
+                     + (f" · {r0['note']}" if r0.get("note") else f" · gugur {r0.get('dropped')}"))
+        for k, r in (r0.get("results") or {}).items():
+            lines.append(f"  pegang {r.get('h')} hari {r.get('verdict'):<14} n {r.get('n')} ({r.get('n_dates')} tgl, "
+                         f"{r.get('n_assets')} aset) · AR {r.get('mean_ar')}% · di atas median {r.get('beat')}% (CI "
+                         f"{r.get('ci_lo')}..{r.get('ci_hi')}) · paruh {r.get('half_1')}/{r.get('half_2')} · null p95 "
+                         f"{r.get('null_p95')} · net {r.get('ret_net')}% · menang {r.get('hit')}%")
+        a_ = r0.get("ath_info")
+        if a_:
+            lines.append(f"  info 📉 ≥80% di bawah puncak data, 20 hari: AR {a_.get('mean_ar')}% · di atas median "
+                         f"{a_.get('beat')}% (CI {a_.get('ci_lo')}..{a_.get('ci_hi')}) · n {a_.get('n')} → {a_.get('verdict')}")
     for sq_key, sq_title in (("squeeze", "🧨 SHORT SQUEEZE CRYPTO 2024–2026 (funding ≤ −0,03% & OI +20%)"),
                              ("squeeze_oos", "🧨 KONFIRMASI TERTINGGAL 2021–2023 (aturan sama)")):
         sq = data.get(sq_key)
@@ -1368,6 +1617,16 @@ def main(argv: List[str]) -> None:
             run_exit(cls, progress=_cli_progress)
     elif cmd == "INTRADAY":
         run_intraday(progress=_cli_progress)
+    elif cmd in ("SMALLQ", "TVL", "CRYPTOMOM", "SUBMENU"):
+        if cmd in ("SMALLQ", "SUBMENU"):
+            print("📈 Skor Kekuatan di saham kecil (histori dari cache radar) …")
+            run_smallq(progress=_cli_progress)
+        if cmd in ("TVL", "SUBMENU"):
+            print("🏦 TVL naik (DefiLlama + candle Binance) …")
+            run_tvl(progress=_cli_progress)
+        if cmd in ("CRYPTOMOM", "SUBMENU"):
+            print("🔥 Momentum 30 hari crypto (200 koin, candle Binance) …")
+            run_cryptomom(progress=_cli_progress)
     elif cmd == "SQUEEZE":
         print("🧨 Short squeeze crypto — unduh arsip futures data.binance.vision (sekali, lalu cache) …")
         run_squeeze(progress=_cli_progress)
