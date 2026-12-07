@@ -7,11 +7,12 @@ QuantPulse — analisa Saham IDX, Crypto, Forex & emas.
 Jalankan:
     python -m streamlit run app.py
 
-Halaman (sidebar):
-    Pasar        : Ringkasan · Saham IDX · Crypto · Forex & emas · Watchlist · Detail aset
-                   (tiap pasar: kondisi pasar → Analisa & bandingkan 6 langkah → watchlist → peringkat cepat)
-    Riset saham  : Fundamental · IPO
-    Alat & info  : Kalkulator lot · Kalender & bank sentral · Berita
+Halaman (sidebar, per pasar → per tujuan; tiap halaman punya baris "Untuk apa:" + status uji):
+    (atas)       : Ringkasan · Watchlist · Detail aset
+    Saham IDX    : Swing teruji · Investasi / fundamental · Radar saham kecil · IPO
+    Crypto       : Swing & hold 60 hari · Bedah koin · Radar crypto
+    Forex & emas : Main berita · Swing konteks · Panel emas CME
+    Alat         : Kalkulator lot · Kalender & bank sentral · Berita · Belajar
     Lab          : latih ulang & uji model (hanya bila diaktifkan di sidebar)
 """
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from types import SimpleNamespace
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -68,13 +70,16 @@ try:
     import market_news as mnews
     import news_trends as ntr
     import ipo_engine as ipo
-    from ui_theme import TOKENS as THEME_TOKENS, inject_css, page_header, section
+    from ui_theme import TOKENS as THEME_TOKENS, inject_css, page_header, purpose, section
     import confluence as cf
     import decision as dc
     import learn_page
     import learn_content
     import fin_report
     import edge_lab
+    import research
+    import gold_cme
+    import radar
     import position_sizing as ps
     import stock_report as srp
     import market_report as mrp
@@ -645,13 +650,13 @@ def render_sidebar() -> Tuple[bool, bool]:
                     unsafe_allow_html=True)
         with st.expander("Panduan singkat", icon=":material/help:"):
             st.markdown(
-                "1. Buka pasar: **Saham IDX**, **Crypto**, atau **Forex & emas**.\n"
+                "1. Pilih menu sesuai tujuan — tiap halaman punya baris **Untuk apa** & label TERUJI / BELUM TERUJI.\n"
                 "2. **Analisa & bandingkan**: ketik 1–6 kode → laporan 6 langkah + skor (75+ akumulasi, "
                 "45–74 watchlist).\n"
                 "3. Utamakan yang Skor Kekuatan **✅ Kandidat** (Q4/Q5) — satu-satunya yang teruji.\n"
                 "4. Simpan ke **Watchlist**, cek lagi apakah sudah naik kelas.\n"
                 "5. **Detail aset**: chart, rencana & kalkulator lot (rugi bila kena SL ±1% modal).\n"
-                "6. Forex: main cepat saat rilis berita (tab Main cepat), swing lewat 6 langkah."
+                "6. Forex: **Main berita** saat rilis (teruji), **Swing konteks** untuk latar (belum teruji)."
             )
         with st.expander("Lab (pengembang)", icon=":material/science:"):
             st.toggle("Tampilkan menu Lab", value=False, key="research_mode",
@@ -797,6 +802,276 @@ def _strength_picks(ok: List[AnalysisResult], v2: Dict[str, Any]) -> List[Analys
     return picks
 
 
+PICKS_PER_MARKET = 3
+PICKS_PER_GROUP = 2
+
+
+def best_picks(asset_class: str) -> Tuple[List[Tuple[AnalysisResult, Any]], Dict[str, int]]:
+    """Saring bertingkat memakai HANYA aturan yang teruji: Q5 (peluang historis tertinggi) → tanpa buyback 30 hari
+    (event study negatif) → konfluensi ≥ median kandidat didahulukan (lolos uji awal) → maks. 2 per sektor/kategori →
+    maks. 3 per pasar. Return ([(hasil, keputusan)], hitungan tiap tahap)."""
+    ok, confs, scs, _cats, med = ranking_inputs(asset_class)
+    calib = calib_for(asset_class)
+    rows = []
+    n_scored = 0
+    for r in ok:
+        sc = scs.get(r.ticker)
+        if not sc:
+            continue
+        n_scored = max(n_scored, int(sc.get("n") or 0))
+        d = dc.decide(asset_class, sc, getattr(confs.get(r.ticker), "score", None),
+                      _below_ema200(r), med, calib)
+        rows.append((r, d))
+    funnel = {"dinilai": n_scored or len(rows), "dicek": len(rows)}
+    q5 = [(r, d) for r, d in rows if d.quintile == 5]
+    funnel["q5"] = len(q5)
+    clean = [(r, d) for r, d in q5 if not _has_buyback(r)]
+    funnel["bersih"] = len(clean)
+    clean.sort(key=lambda x: (x[1].konf_tier == "tinggi", x[1].pct or 0), reverse=True)
+    funnel["konf_tinggi"] = sum(1 for _r, d in clean if d.konf_tier == "tinggi")
+    picks, groups = [], {}
+    for r, d in clean:
+        code = r.ticker.replace(".JK", "").split("/")[0]
+        g = ((learn_content.STOCK_SECTOR.get(code) or ("?",))[0] if asset_class == "IDX"
+             else learn_content.CRYPTO_CATEGORY_OF.get(code, "?"))
+        if groups.get(g, 0) >= PICKS_PER_GROUP:
+            continue
+        groups[g] = groups.get(g, 0) + 1
+        picks.append((r, d))
+        if len(picks) >= PICKS_PER_MARKET:
+            break
+    funnel["dipilih"] = len(picks)
+    return picks, funnel
+
+
+TOP_STATUS = {"ok": ("TERUJI", "t-ok"), "no": ("BELUM TERUJI", "t-no"), "info": ("INFO", "t-info")}
+
+
+def render_top_cards(title: str, sub: str, status: str, items: List[Dict[str, Any]], key: str) -> None:
+    """Kartu 'N terkuat' seragam untuk tiap menu. item: name, badge=(teks, kelas), big, big_sub, color, why=[...],
+    act=("detail", ticker) | ("send", asset_class, ticker) | None."""
+    lbl, cls = TOP_STATUS.get(status, TOP_STATUS["info"])
+    st.markdown(f'<div class="qp-top-head"><h3>{esc(title)}</h3><span class="qp-tag {cls}">{lbl}</span></div>'
+                f'<div class="qp-summary" style="margin-top:2px">{sub}</div>', unsafe_allow_html=True)
+    if not items:
+        st.markdown('<div class="qp-empty">Belum ada yang lolos saringan.</div>', unsafe_allow_html=True)
+        return
+    cols = st.columns(max(len(items), 3), gap="small")
+    for rank, (col, it) in enumerate(zip(cols, items), start=1):
+        badge = it.get("badge")
+        why = "".join(f"<div>• {esc(w)}</div>" for w in (it.get("why") or [])[:4])
+        with col:
+            st.markdown(
+                f'<div class="qp-pick"><div class="qp-pick-rank">#{rank}</div>'
+                f'<div class="qp-pick-name">{esc(it["name"])}</div>'
+                + (f'<div class="qp-pick-row"><span class="qp-badge {badge[1]}">{esc(badge[0])}</span></div>' if badge else "")
+                + (f'<div class="qp-pick-why">{why}</div>' if why else "")
+                + (f'<div class="qp-pick-score" style="color:{it.get("color") or "var(--qp-text)"}">{esc(it["big"])}'
+                   f'<small> {esc(it.get("big_sub", ""))}</small></div>' if it.get("big") is not None else "")
+                + "</div>", unsafe_allow_html=True)
+            act = it.get("act")
+            if act and st.button("Analisa", key=f"top_{key}_{rank}", width="stretch", icon=":material/arrow_forward:"):
+                if act[0] == "detail":
+                    open_detail(act[1], "pick")
+                else:
+                    _radar_send(act[1], [act[2]])
+
+
+# -----------------------------------------------------------------------------
+# Rincian & bukti untuk kartu "terkuat": tiap alasan disertai data / pengumuman / berita + link sumber
+# -----------------------------------------------------------------------------
+TAG_EXPLAIN = (
+    ("⚡ aksi korporasi", "Ada pengumuman resmi BEI 90 hari terakhir: akuisisi/merger, rights issue, private placement, "
+                         "tender offer atau laporan kepemilikan. Bukti = daftar pengumuman di bawah (klik untuk buka PDF/halaman BEI)."),
+    ("🚪 jejak backdoor", "Beberapa jejak calon backdoor listing muncul dalam 180 hari: pengendali baru, tender offer wajib, "
+                         "tambah modal ke pihak baru, ubah kegiatan usaha/nama/pengurus, inbreng. Makin banyak jejak, makin "
+                         "kuat dugaan — tetapi saham isu backdoor sering sudah naik duluan & rawan UMA/suspensi."),
+    ("📰 ramai diberitakan", "≥ 5 berita dalam 30 hari (Google News). Ramai ≠ pasti naik — baca beritanya di bawah."),
+    ("📈 momentum", "Skor Kekuatan Q4–Q5 dibanding 104 saham besar: tren & kekuatan harga di atas kebanyakan saham."),
+    ("📊 naik + volume ramai", "Harga naik 5 hari dengan volume ≥ 1,5× rata-rata 20 hari. Sudah diuji (Des 2026): di antara "
+                              "kandidat Q5, TIDAK terbukti lebih baik dari yang lain — 0 poin."),
+    ("• naik + volume sepi", "Harga naik dengan volume < 0,8× rata-rata. Sudah diuji: TIDAK terbukti lebih buruk (bukan "
+                            "'jebakan' secara statistik) — 0 poin."),
+    ("⚠️ turun + volume ramai", "Harga turun dengan volume besar → tanda distribusi (banyak yang jual)."),
+    ("📉 ≥50% dari puncak", "Harga ≤ separuh harga tertinggi 3 tahun. Sudah diuji (Des 2026): TIDAK terbukti naik lebih tinggi."),
+    ("🌏 asing akumulasi", "7 hari bursa terakhir: investor asing beli bersih ≥ 5 hari dan totalnya ≥ 5% nilai transaksi "
+                          "(data resmi BEI, semua akun asing digabung). Sudah diuji (Des 2026, 346 saham, 3 tahun): TIDAK "
+                          "terbukti naik lebih tinggi dari saham lain — 0 poin."),
+    ("⚠️ asing distribusi", "7 hari terakhir: asing jual bersih ≥ 5 hari dan totalnya ≤ −5% nilai transaksi. Belum teruji."),
+    ("⚠️ Q1", "Skor Kekuatan Q1: tren turun — di uji historis paling tertinggal."),
+    ("⚠️ UMA", "Bursa mengumumkan Unusual Market Activity / suspensi — gerak tidak wajar, risiko tinggi."),
+    ("⚠️ buyback", "Sedang buyback. Uji event study: saham buyback cenderung tertinggal sesudahnya."),
+    ("💰 fees naik", "Pendapatan protokol (fees) 30 hari naik ≥ 20% vs 30 hari sebelumnya → produknya makin dipakai. "
+                    "Sudah diuji (Des 2026, 55 koin): TIDAK terbukti naik lebih tinggi dari koin lain — 0 poin."),
+    ("🏦 TVL naik", "Dana yang dikunci di protokol naik ≥ 15% dalam 7 hari → uang masuk ke ekosistemnya."),
+    ("🧨 short berjejal", "Funding negatif (yang short membayar) dan open interest naik ≥ 20% dalam 7 hari = banyak posisi "
+                         "jual baru. Sudah diuji dua periode: squeeze TIDAK terbukti, dan arahnya tidak konsisten — 2024–2026 "
+                         "tertinggal (20 hari −5,0% vs koin lain), 2021–2023 malah unggul (+3,8%). Tidak bisa dipakai ke arah "
+                         "mana pun — 0 poin."),
+    ("🔥 momentum 30h", "Harga naik ≥ 30% dalam 30 hari."),
+    ("📉 ≥80% dari ATH", "Harga ≤ 20% dari puncak sepanjang masa (belum teruji)."),
+    ("⚠️ FDV", "Valuasi penuh ≥ 2× market cap → masih banyak token yang akan dilepas (unlock) ke pasar."),
+    ("⚠️ long berjejal", "Funding tinggi + open interest naik → terlalu banyak posisi beli, rawan dijatuhkan."),
+)
+
+
+def tag_meaning(tag: str) -> str:
+    for key, text in TAG_EXPLAIN:
+        if tag.startswith(key):
+            return text
+    return ""
+
+
+def _news_objs(rows: List[Dict[str, Any]]) -> List[Any]:
+    return [SimpleNamespace(title=str(n.get("title") or ""), url=n.get("url"), source=str(n.get("source") or ""),
+                            published=n.get("published"), important=bool(n.get("important")),
+                            reasons=list(n.get("reasons") or []), category="") for n in rows or []]
+
+
+def _link_row(links: List[Tuple[str, str]]) -> str:
+    return " · ".join(f'<a href="{esc(u)}" target="_blank">{esc(t)}</a>' for t, u in links if u)
+
+
+def foreign_table(fa: Optional[Dict[str, Any]]) -> Optional[pd.DataFrame]:
+    """Rincian harian asing 7 hari (Rp miliar) untuk panel bukti."""
+    if not fa or not fa.get("days"):
+        return None
+    m = lambda v: round(v / 1e9, 2) if v is not None and np.isfinite(v) else None  # noqa: E731
+    return pd.DataFrame([{"Tanggal": d["date"], "Asing beli (Rp M)": m(d.get("buy")), "Asing jual (Rp M)": m(d.get("sell")),
+                          "Bersih (Rp M)": m(d.get("net"))} for d in fa["days"]])
+
+
+def render_evidence(name: str, tags: List[str], facts: List[str], ann: List[Dict[str, Any]],
+                    news: List[Any], links: List[Tuple[str, str]], expanded: bool = False,
+                    table: Optional[pd.DataFrame] = None) -> None:
+    """Satu panel bukti: alasan (arti tiap tag) → data → pengumuman resmi → berita → link sumber."""
+    with st.expander(f"🔎 Bukti & sumber · {name}", expanded=expanded):
+        if tags:
+            st.markdown("**Kenapa masuk daftar**")
+            st.markdown("".join(f'<div style="margin:2px 0 8px;font-size:13.5px"><b>{esc(t)}</b>'
+                                f'<div style="color:var(--qp-muted)">{esc(tag_meaning(t))}</div></div>'
+                                for t in tags), unsafe_allow_html=True)
+        if facts:
+            st.markdown("**Data**")
+            st.markdown('<div style="font-size:13.5px">' + "".join(f"<div>• {esc(f)}</div>" for f in facts) + "</div>",
+                        unsafe_allow_html=True)
+        if table is not None and len(table):
+            st.markdown("**Aliran dana asing 7 hari (data BEI)**")
+            st.dataframe(table, hide_index=True, width="stretch")
+        if ann:
+            st.markdown("**Pengumuman resmi BEI (bukti aksi korporasi / jejak)**")
+            st.markdown("".join(
+                f'<div class="qp-kv" style="gap:14px;align-items:flex-start"><span>'
+                + (f'<a href="{esc(a["url"])}" target="_blank" style="color:var(--qp-text)">{esc(a["title"])}</a>'
+                   if a.get("url") else esc(a["title"]))
+                + f'</span><span style="white-space:nowrap;color:var(--qp-muted)">{esc(a.get("label", ""))} · '
+                  f'{esc(a.get("date", ""))}</span></div>' for a in ann), unsafe_allow_html=True)
+        if news:
+            st.markdown(f"**Berita ({len(news)})**")
+            st.markdown(f'<div>{_news_rows_html(news, show_cat=False)}</div>', unsafe_allow_html=True)
+        elif news is not None:
+            st.caption("Belum ada berita yang tersimpan — jalankan ulang radar / buka Detail aset.")
+        if links:
+            st.markdown(f'<div style="margin-top:8px">Sumber lain: {_link_row(links)}</div>', unsafe_allow_html=True)
+        st.caption("Ringkasan isi artikel tidak dibuat otomatis (butuh layanan AI); judul, sumber & link disediakan "
+                   "agar Anda bisa membaca aslinya. Arti tiap tanda = aturan aplikasi, bukan jaminan.")
+
+
+def idx_links(code: str) -> List[Tuple[str, str]]:
+    return [("Profil & laporan BEI", f"https://www.idx.co.id/id/perusahaan-tercatat/profil-perusahaan-tercatat/{code}"),
+            ("Keterbukaan informasi BEI", "https://www.idx.co.id/id/perusahaan-tercatat/keterbukaan-informasi/"),
+            ("Google News", f"https://news.google.com/search?q=%22{code}%22%20saham&hl=id")]
+
+
+def crypto_links(sym: str, cg_id: Optional[str] = None, slug: Optional[str] = None) -> List[Tuple[str, str]]:
+    out = []
+    if cg_id:
+        out.append(("CoinGecko", f"https://www.coingecko.com/en/coins/{cg_id}"))
+    if slug:
+        out.append(("DefiLlama (fees & TVL)", f"https://defillama.com/protocol/{slug}"))
+    out += [("Futures Gate.io (funding & OI)", f"https://www.gate.io/futures/USDT/{sym}_USDT"),
+            ("Google News", f"https://news.google.com/search?q={sym}%20crypto&hl=id")]
+    return out
+
+
+def render_pick_evidence(items: List[Tuple[str, str, List[str]]], key: str) -> None:
+    """Bukti untuk kartu pilihan (ticker, nama, alasan) — berita diambil saat toggle dinyalakan."""
+    if not items or not st.toggle("Tampilkan bukti, berita & sumber", key=f"ev_{key}"):
+        return
+    for ticker, name, reasons in items:
+        try:
+            feed = cached_ticker_news(ticker, st.session_state.nonce)
+            news = list(feed.items)[:8]
+        except Exception:  # noqa: BLE001
+            news = []
+        if ticker.endswith(".JK"):
+            code = ticker[:-3]
+            ann = []
+            try:
+                snap = ce.get_catalysts(ticker, 90)
+                ann = [{"date": e.when[:10], "title": e.title, "url": e.url, "label": e.label} for e in snap.events][:8]
+            except Exception:  # noqa: BLE001
+                pass
+            links = idx_links(code)
+            table = foreign_table(foreign_of(ticker))
+        else:
+            table = None
+            base = ticker.split("/")[0].split("=")[0]
+            ann, links = [], (crypto_links(base) if "/" in ticker else
+                              [("Kalender ekonomi", "https://www.forexfactory.com/calendar")])
+        render_evidence(name, [], reasons, ann, news, links, table=table)
+
+
+VOL_ICON = {"good": "✅", "warn": "⚠️", "neutral": "•"}
+
+
+def vol_line(df: Any, ac: str) -> List[str]:
+    """Satu alasan volume untuk kartu (kosong bila data volume tidak cukup, mis. forex)."""
+    vc = dc.volume_confirm(df, ac) if df is not None else None
+    return [f"{VOL_ICON[vc['kind']]} {vc['text']}"] if vc else []
+
+
+def render_class_picks(ac: str, heading: str = "") -> None:
+    """Pilihan terkuat satu pasar teruji (maks. 3 — aturan teruji: maks. 3 per pasar, 2 per sektor)."""
+    try:
+        with st.spinner(f"Menyaring {BT_CLASSES.get(ac, ac)}…"):
+            picks, fn = best_picks(ac)
+    except Exception as exc:  # noqa: BLE001
+        st.caption(f"{BT_CLASSES.get(ac, ac)}: gagal disaring ({friendly_error(exc)}).")
+        return
+    c = (calib_for(ac) or {}).get("by_q", {}).get("5", {})
+    odds = f" · historis {c['beat']:.0f}% di atas median (acak 50%)" if c.get("beat") is not None else ""
+    items = []
+    for r, d in picks:
+        fit = dc.style_fit(d)
+        items.append({"name": r.display, "badge": (d.label, d.badge_class), "big": f"{(d.pct or 0):.0f}",
+                      "big_sub": f"Skor Kekuatan · #{d.rank}/{d.n}", "color": score_color(d.pct or 0),
+                      "why": vol_line(r.indicators, ac) + foreign_line(r.ticker) + ([fit[0][0]] if fit else []),
+                      "act": ("detail", r.ticker)})
+    render_top_cards(heading or f"{BT_CLASSES.get(ac, ac)}{odds}",
+                     f"Saringan: {fn['dinilai']} dinilai → {fn['q5']} di Q5 → {fn['bersih']} tanpa buyback → "
+                     f"{fn['konf_tinggi']} konfluensi tinggi → <b>{fn['dipilih']} dipilih</b> (maks. 3, maks. 2 per sektor). "
+                     f"Baris volume & asing = fakta pendukung saja: sudah diuji (Des 2026) dan TIDAK terbukti membedakan "
+                     f"hasil di antara kandidat Q5"
+                     + (esc(odds) if heading else ""), "ok", items, f"best_{ac}")
+    if not picks:
+        st.caption("Tidak ada yang lolos semua saringan hari ini — tidak beli juga keputusan.")
+    else:
+        render_pick_evidence([(r.ticker, r.display, [d.label, d.action] + vol_line(r.indicators, ac) + foreign_line(r.ticker)
+                               + [x[0] for x in dc.style_fit(d)][:1]) for r, d in picks], f"best_{ac}_{heading[:6]}")
+
+
+def render_best_picks() -> None:
+    """Pilihan terkuat hari ini: paling banyak 3 per pasar teruji, sudah melewati semua saringan teruji."""
+    st.markdown('<div class="qp-section"><h3>Pilihan terkuat hari ini</h3><span class="qp-section-sub">Hanya Q5 Skor '
+                'Kekuatan (peluang historis tertinggi) · tanpa buyback · konfluensi tinggi didahulukan · maks. 2 per '
+                'sektor · data harian</span></div>', unsafe_allow_html=True)
+    for ac in ("IDX", "CRYPTO"):
+        render_class_picks(ac)
+    st.caption("Forex: pair yang paling bisa diandalkan saat rilis ada di Forex & emas → Main berita. Daftar lengkap & "
+               "alasan tiap aset ada di menu pasar. Bukan nasihat keuangan — tetap pakai SL & ukuran posisi dari Rencana.")
+
+
 def render_top_opportunities(results: List[AnalysisResult], timeframe: str) -> None:
     """Strip 3 sinyal terkuat — titik awal sebelum melihat tabel lengkap."""
     ok = [r for r in results if r.ok]
@@ -922,6 +1197,13 @@ def build_chart(r: AnalysisResult, bars: int, show_plan: bool, show_sr: bool,
             _hline(lv, f"S{i}", t["s_sma20"], "dot")
         for i, lv in enumerate(ress, start=1):
             _hline(lv, f"R{i}", t["s_sma50"], "dot")
+    if "XAU" in str(r.display).upper():                       # level opsi CME yang Anda tempel (chart = harga GC=F)
+        lo_, hi_ = float(df["Low"].min()) - span * 0.5, float(df["High"].max()) + span * 0.5
+        for lv in gold_cme.chart_levels():
+            if lo_ <= lv["y"] <= hi_:
+                fig.add_hline(y=lv["y"], row=1, col=1, line=dict(color=t["warn"], width=1, dash="dot"),
+                              annotation_text=lv["label"], annotation_position="bottom right",
+                              annotation_font=dict(size=10, color=t["warn"]))
     if show_plan and r.trade_plan and not _idx_short(r):
         p = r.trade_plan
         _hline(p.stop_loss, "SL", t["crit"], "dash")
@@ -1024,8 +1306,8 @@ def render_deep_dive_header(r: AnalysisResult) -> None:
              "tren besar", "", ""),
             ("ATR (gerak harian)", f"{atr / pip:,.0f} pip" if is_num(atr) else "—", "", "", ""),
         ]), unsafe_allow_html=True)
-        st.caption("Forex: main cepat → banner rilis berita (teruji di jam pertama). Swing → menu Forex & emas, "
-                   "tab Swing (6 langkah, belum teruji).")
+        st.caption("Forex: main cepat → banner rilis berita (teruji di jam pertama). Swing → menu Forex & emas → "
+                   "Swing konteks (6 langkah, belum teruji).")
         return
 
     if r.asset_class in V2_CLASSES:
@@ -1413,6 +1695,11 @@ def render_deep_dive(timeframe: str, enforce: bool, redistribute: bool) -> None:
             render_pair_news_inline(r.ticker)
         if r.asset_class == AssetClass.IDX.value:
             render_catalyst_panel(r.ticker)
+            fa = foreign_of(r.ticker)
+            if fa:
+                st.markdown(f'<div class="qp-summary"><b>{esc(foreign_line(r.ticker)[0])}</b> · aturan 🌏: beli bersih ≥ 5/7 '
+                            'hari & ≥ 5% transaksi (uji Des 2026: tidak terbukti; gabungan semua akun asing)</div>', unsafe_allow_html=True)
+                st.dataframe(foreign_table(fa), hide_index=True, width="stretch")
         if r.asset_class in (AssetClass.IDX.value, AssetClass.CRYPTO.value):
             render_ticker_news(r.ticker)
     with t_plan:
@@ -1601,6 +1888,29 @@ def _pair_badge(direction: str) -> str:
     return f'<span class="qp-badge {cls}">{text}</span>'
 
 
+def driver_reasons(radar: Any, ccy: str, top: int = 3) -> List[Dict[str, Any]]:
+    """Alasan arah satu mata uang: per event penggerak → angka vs perkiraan, besar kejutan, dan keyakinan teruji."""
+    evs = [i for i in radar.events if i.event.currency == ccy and i.label in ("BULLISH", "BEARISH")]
+    evs.sort(key=lambda i: abs(i.weight * i.bias), reverse=True)
+    out = []
+    for i in evs[:top]:
+        ev, word = i.event, ("menguat" if i.label == "BULLISH" else "melemah")
+        z = abs(getattr(i, "z_score", 0.0) or 0.0)
+        size = "besar" if z >= 1.5 else "sedang" if z >= 0.5 else "kecil"
+        zt = f"{z:.1f}".replace(".", ",")
+        if ev.actual_raw:
+            why = (f"Aktual {ev.actual_raw} vs perkiraan {ev.forecast_raw or '—'} · kejutan {size} ({zt}× kejutan biasa)"
+                   + (" · untuk data ini angka tinggi = buruk" if getattr(ev, "polarity", 1) < 0 else ""))
+            cf_ = release_confidence(radar, i)
+            conf = (f"keyakinan {cf_['hit']:.0f}% (arah jam pertama benar pada {cf_['n']} rilis serupa)" if cf_
+                    else "keyakinan: jalankan news_lab.py CONFIDENCE")
+        else:
+            why = f"Belum rilis · perkiraan {ev.forecast_raw or '—'} vs sebelumnya {ev.previous_raw or '—'}"
+            conf = "sebelum rilis arahnya 50/50 (teruji) — ini hanya perkiraan ekonom"
+        out.append({"title": ev.title, "word": word, "why": why, "conf": conf, "released": bool(ev.actual_raw)})
+    return out
+
+
 def build_strength_meter(radar: NewsRadar, currencies: List[str], now: Optional[datetime] = None) -> go.Figure:
     t = TOKENS
     rows = [radar.outlooks[c] for c in currencies if c in radar.outlooks]
@@ -1615,12 +1925,13 @@ def build_strength_meter(radar: NewsRadar, currencies: List[str], now: Optional[
                "NO DATA": "Tidak ada event"}.get(o.label, "Netral") for o in rows],
         textposition="outside",
         textfont=dict(color=t["text_2"], size=11),
-        customdata=[[o.n_events, o.confidence * 100, (o.drivers[0] if o.drivers else "—"),
+        customdata=[[o.n_events, "<br>".join(
+                         f"• {d['title']}: {d['word']}<br>&nbsp;&nbsp;{d['why']}<br>&nbsp;&nbsp;{d['conf']}"
+                         for d in driver_reasons(radar, o.currency, 2)) or "—",
                      (f"{o.next_event_title} ({_countdown(o.next_event_time, now or datetime.now(timezone.utc))})"
                       if o.next_event_title else "—")] for o in rows],
-        hovertemplate=("<b>%{y}</b><br>Skor: %{x:+.1f}<br>Event: %{customdata[0]}"
-                       "<br>Confidence: %{customdata[1]:.0f}%<br>Driver: %{customdata[2]}"
-                       "<br>Berikutnya: %{customdata[3]}<extra></extra>"),
+        hovertemplate=("<b>%{y}</b> · skor %{x:+.1f} · %{customdata[0]} event<br>%{customdata[1]}"
+                       "<br>Berikutnya: %{customdata[2]}<extra></extra>"),
     ))
     fig.add_vline(x=0, line=dict(color=t["muted"], width=1))
     fig.update_layout(
@@ -1659,6 +1970,144 @@ def load_pair_tests() -> Dict[str, Any]:
         return {}
 
 
+CONF_TEST_FILE = PAIR_TEST_FILE.with_name("news_lab_confidence.json")
+SEQ_TEST_FILE = PAIR_TEST_FILE.with_name("news_lab_sequence.json")
+
+
+@st.cache_data(show_spinner=False)
+def _seq_tests(mtime: float) -> Dict[str, Any]:
+    try:
+        return json.loads(SEQ_TEST_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _json_file(path: Path) -> Dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def render_forex_extra_tests() -> None:
+    """Uji tambahan berita forex: tren pair 4 minggu (TREND) & harga Fed dari yield 2 tahun (FED). Info sampai lolos."""
+    su = _json_file(SEQ_TEST_FILE.with_name("news_lab_surprise.json"))
+    if su.get("s1_persisten"):
+        s1, s2, s3 = su["s1_persisten"], su.get("s2_pendahulu") or {}, su.get("s3_fed") or {}
+        good = [n for n, v in (("kejutan bulan lalu", s1), ("data pendahulu", s2)) if v.get("verdict") == "BISA DITEBAK"]
+        if s3.get("verdict") == "BERGUNA":
+            good.append("siklus kenaikan bunga Fed")
+        st.markdown("**Bisakah aktual vs perkiraan ditebak SEBELUM rilis?**")
+        st.caption(f"Kejutan bulan lalu → sekarang searah {s1.get('hit', '—')}% (CI {s1.get('lo', '—')}–{s1.get('hi', '—')}) · "
+                   f"data pendahulu (ADP→NFP, PPI→CPI) {s2.get('hit', '—')}% · sesudah Fed naik, data aktivitas AS lebih "
+                   f"lemah dari perkiraan {s3.get('weak_after', '—')}% vs lainnya {s3.get('weak_other', '—')}% · "
+                   + (f"**terbukti: {', '.join(good)}** — tampil sebagai peluang kejutan sebelum rilis." if good else
+                      "**tidak ada yang terbukti** — perkiraan ekonom sudah memuat informasi itu, sebelum rilis tetap 50/50.")
+                   + f" ({su.get('n_releases')} rilis, {su.get('period')})")
+    elif not SEQ_TEST_FILE.with_name("news_lab_surprise.json").exists():
+        st.caption("Uji 'kejutan bisa ditebak sebelum rilis?' belum dijalankan — "
+                   "`venv\\Scripts\\python.exe news_lab.py SURPRISE`.")
+    tr = _json_file(SEQ_TEST_FILE.with_name("news_lab_trend.json"))
+    fd = _json_file(SEQ_TEST_FILE.with_name("news_lab_fed.json"))
+    if not tr and not fd:
+        st.caption("Uji tren pair & harga Fed belum dijalankan — `venv\\Scripts\\python.exe news_lab.py NEXT`.")
+        return
+    if tr.get("groups"):
+        g, t = tr["groups"], tr.get("test") or {}
+        word = {"BERGUNA": "terbukti: berita yang searah tren lebih sering benar",
+                "TERBALIK": "terbalik: berita yang melawan tren lebih sering benar"}.get(t.get("verdict"), "tidak terbukti — tren tidak mengubah keyakinan")
+        st.caption(f"**Tren pair 4 minggu:** searah tren {g.get('searah', {}).get('hit', '—')}% vs berlawanan "
+                   f"{g.get('berlawanan', {}).get('hit', '—')}% arah benar · selisih {t.get('diff')} poin "
+                   f"(CI {t.get('lo')}..{t.get('hi')}) → {word}.")
+    if fd.get("verdict"):
+        if fd.get("reversal"):
+            r = fd["reversal"]
+            word = {"BERBALIK": "terbukti 'sell the news': USD cenderung berbalik dari arah yield",
+                    "MENGIKUTI": "terbukti USD cenderung mengikuti arah yield"}.get(fd["verdict"], "tidak terbukti — arah sesudah FOMC tidak bisa ditebak dari harga yang sudah terbentuk")
+            st.caption(f"**Harga Fed (yield 2 tahun ≥ {fd.get('min_move')} poin dalam 20 hari sebelum FOMC):** USD berbalik "
+                       f"{r.get('hit')}% dari {fd.get('n')} keputusan (CI {r.get('lo')}–{r.get('hi')}%) → {word}.")
+        else:
+            st.caption(f"**Harga Fed:** {fd.get('verdict')} {fd.get('error', '')}")
+
+
+def render_sequence_result() -> None:
+    """Hasil uji rangkaian data (news_lab SEQUENCE): apakah rilis yang searah data 14 hari sebelumnya lebih sering benar."""
+    try:
+        rep = _seq_tests(SEQ_TEST_FILE.stat().st_mtime)
+    except OSError:
+        st.caption("Uji rangkaian data (rilis searah data 14 hari sebelumnya lebih yakin?) belum dijalankan — "
+                   "`venv\\Scripts\\python.exe news_lab.py SEQUENCE`.")
+        return
+    g, t = rep.get("groups") or {}, rep.get("test") or {}
+    if not g:
+        return
+    label = {"searah": "Searah data 14 hari sebelumnya", "berlawanan": "Berlawanan dengan data sebelumnya",
+             "tanpa": "Tanpa konteks / campur"}
+    items = [(label.get(k, k), f"{v['hit']:.0f}%", f"{v['n']} reaksi", f"CI 95%: {v.get('lo')}–{v.get('hi')}%", "")
+             for k, v in g.items() if v.get("hit") is not None]
+    st.markdown("**Rangkaian data** · contoh: NFP jelek lalu CPI juga di bawah perkiraan untuk USD")
+    st.markdown(_stat_grid(items), unsafe_allow_html=True)
+    ok = t.get("verdict") == "BERGUNA"
+    st.caption(f"Uji (pra-registrasi): searah − berlawanan = {t.get('diff')} poin (CI {t.get('lo')}..{t.get('hi')}) → "
+               + ("**terbukti** — rilis yang searah rangkaian data lebih sering benar di jam pertama." if ok else
+                  "**tidak terbukti** — data sebelumnya sudah masuk ke perkiraan ekonom, jadi tidak menambah keyakinan. "
+                  "Pakai besar kejutan & jumlah data searah di jam yang sama (teruji).")
+               + f" Periode {rep.get('period', '—')}.")
+
+
+@st.cache_data(show_spinner=False)
+def _conf_tests(mtime: float) -> Dict[str, Any]:
+    try:
+        return json.loads(CONF_TEST_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def release_confidence(radar: Any, item: Any) -> Optional[Dict[str, Any]]:
+    """Keyakinan arah jam pertama sesudah rilis dari uji historis (news_lab CONFIDENCE): gabungkan semua data mata uang
+    yang sama dalam 60 menit → ukuran kejutan terbesar & kesepakatan → % arah benar kelompok itu (bukan 100%)."""
+    try:
+        tab = _conf_tests(CONF_TEST_FILE.stat().st_mtime)
+    except OSError:
+        return None
+    pooled = tab.get("pooled") or {}
+    if not pooled:
+        return None
+    ev = item.event
+    same = [j for j in radar.events if j.event.currency == ev.currency and j.event.actual_raw
+            and j.label in ("BULLISH", "BEARISH") and j.event.time_utc
+            and abs((j.event.time_utc - ev.time_utc).total_seconds()) <= 3600]
+    if not same:
+        return None
+    bias = sum(j.bias for j in same)
+    zmax = max(abs(getattr(j, "z_score", 0.0) or 0.0) for j in same)
+    lo_e, hi_e = tab.get("edges") or (0.5, 1.5)
+    size = "kecil" if zmax < lo_e else "sedang" if zmax < hi_e else "besar"
+    pos, neg = sum(1 for j in same if j.bias > 0), sum(1 for j in same if j.bias < 0)
+    agree = "tunggal" if len(same) == 1 else ("searah" if pos == 0 or neg == 0 else "campur")
+    pick = None
+    for key in (f"combo:{size}|{agree}", f"size:{size}", "semua"):
+        r = pooled.get(key) or {}
+        if r.get("hit") is not None and r.get("n", 0) >= 30:
+            pick = (key, r)
+            break
+    if pick is None:
+        return None
+    tests = tab.get("tests") or {}
+    reasons = [(size == "besar", f"Kejutan {size} (terbesar {zmax:.1f}".replace(".", ",") + "× kejutan biasa)"),
+               (agree == "searah", {"tunggal": "Satu data saja",
+                                    "searah": f"{len(same)} data searah",
+                                    "campur": f"{len(same)} data, arahnya berlawanan"}[agree])]
+    notes = []
+    for name, label in (("besar_vs_kecil", "Besar kejutan"), ("searah_vs_tunggal", "Beberapa data searah")):
+        t = tests.get(name) or {}
+        if t.get("verdict"):
+            notes.append(f"{label}: {'terbukti menaikkan peluang' if t['verdict'] == 'BERGUNA' else 'belum terbukti menaikkan peluang'}"
+                         + (f" ({t['diff']:+.0f} poin)" if t.get("diff") is not None else ""))
+    return {"dir": 1 if bias > 0 else -1, "hit": pick[1]["hit"], "n": pick[1]["n"], "lo": pick[1].get("lo"),
+            "hi": pick[1].get("hi"), "group": pick[0], "reasons": reasons, "notes": notes}
+
+
 def pair_test_cell(r: Dict[str, Any]) -> str:
     """'✓ 65% terbukti' / '≈ 47% acak' / '✗ 41% berlawanan'."""
     if not r or "hit" not in r:
@@ -1676,6 +2125,86 @@ def pair_test_line(pair: str) -> str:
     return (f'Uji historis: sebelum rilis <b>{esc(pair_test_cell(res.get("pre")))}</b> · jam pertama sesudah rilis '
             f'<b>{esc(pair_test_cell(res.get("post")))}</b> · masuk 1 jam sesudah '
             f'<b>{esc(pair_test_cell(res.get("after")))}</b>')
+
+
+def _fmt_data(v: float, unit: str, nd: int = 1) -> str:
+    u = (unit or "").upper()
+    if u in ("K", "M", "B", "T"):
+        div = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}[u]
+        x = v / div
+        txt = f"{x:.0f}" if abs(x) >= 10 else f"{x:.1f}"
+        return txt.replace(".", ",") + u
+    if u == "%":
+        return f"{v:.{nd}f}%".replace(".", ",")
+    return f"{v:.{max(nd, 2)}f}".replace(".", ",")
+
+
+def pre_release_plan(radar: Any, item: Any) -> Optional[Dict[str, Any]]:
+    """SEBELUM rilis: arah tetap 50/50 (teruji), tetapi keyakinan SESUDAH rilis bisa direncanakan per skenario angka:
+    ambang kejutan besar (perkiraan ± 1,5× kejutan biasa) → % arah benar historis kelompoknya."""
+    import forex_news_engine as fne
+    try:
+        tab = _conf_tests(CONF_TEST_FILE.stat().st_mtime)
+    except OSError:
+        return None
+    pooled = tab.get("pooled") or {}
+    if not pooled:
+        return None
+    ev = item.event
+    rule = fne_classify(ev.title)
+    fc, unit = fne.parse_value(ev.forecast_raw)
+    if fc is None:
+        return None
+    step = fne._surprise_step(rule, ev.title, unit, fc)
+    lo_e, hi_e = tab.get("edges") or (0.5, 1.5)
+    same = [j for j in radar.events if j.event.currency == ev.currency and j.event.time_utc
+            and abs((j.event.time_utc - ev.time_utc).total_seconds()) <= 1800 and j.event.forecast_raw]
+    hit = lambda k: (pooled.get(k) or {}).get("hit")  # noqa: E731
+    freq = (tab.get("tag_freq") or {}).get(rule.key_tag) or {}
+    nd = 2 if lo_e * step < 0.1 else 1
+    return {"polarity": rule.polarity, "hi": _fmt_data(fc + hi_e * step, unit, nd),
+            "lo": _fmt_data(fc - hi_e * step, unit, nd),
+            "band_lo": _fmt_data(fc - lo_e * step, unit, nd), "band_hi": _fmt_data(fc + lo_e * step, unit, nd),
+            "big": hit("size:besar"), "small": hit("size:kecil"), "combo": hit("combo:besar|searah"),
+            "searah": hit("agree:searah"), "n_same": len(same), "freq_big": freq.get("besar"), "freq_n": freq.get("n")}
+
+
+def render_confidence_table() -> None:
+    """Ringkasan uji keyakinan sesudah rilis (news_lab CONFIDENCE) — angka yang dipakai banner Mode rilis."""
+    try:
+        tab = _conf_tests(CONF_TEST_FILE.stat().st_mtime)
+    except OSError:
+        tab = {}
+    pooled = tab.get("pooled") or {}
+    st.markdown('<div class="qp-section"><h3>Seberapa yakin arah sesudah rilis?</h3><span class="qp-section-sub">'
+                'Persentase arah jam pertama benar, dikelompokkan menurut besar kejutan & jumlah data searah · angka ini '
+                'yang tampil di banner Mode rilis</span></div>', unsafe_allow_html=True)
+    if not pooled:
+        st.caption("Belum dihitung — jalankan `venv\\Scripts\\python.exe news_lab.py CONFIDENCE`.")
+        return
+    cards = [("semua", "Semua rilis", "rata-rata"), ("size:kecil", "Kejutan kecil", "angka dekat perkiraan"),
+             ("size:besar", "Kejutan besar", "≥ 1,5× kejutan biasa"), ("agree:searah", "Beberapa data searah",
+                                                                        "mis. NFP + pengangguran + upah"),
+             ("combo:besar|searah", "Besar + searah", "kondisi paling kuat"),
+             ("combo:sedang|campur", "Sedang + berlawanan", "hindari")]
+    items = []
+    for key, title, sub_ in cards:
+        r = pooled.get(key) or {}
+        if r.get("hit") is None:
+            continue
+        hit = float(r["hit"])
+        items.append((title, f"{hit:.0f}%", f"{sub_} · {r['n']} rilis",
+                      f"Rentang kepercayaan 95%: {r.get('lo')}–{r.get('hi')}%", "good" if hit >= 75 else
+                      "crit" if hit < 55 else ""))
+    st.markdown(_stat_grid(items), unsafe_allow_html=True)
+    t = tab.get("tests") or {}
+    bits = [f"{lbl}: {v['diff']:+.0f} poin ({'terbukti' if v.get('verdict') == 'BERGUNA' else 'belum terbukti'})"
+            for lbl, v in (("Kejutan besar vs kecil", t.get("besar_vs_kecil") or {}),
+                           ("Data searah vs satu data", t.get("searah_vs_tunggal") or {})) if v.get("diff") is not None]
+    st.caption(" · ".join(bits) + f" · periode {tab.get('period', '—')}. Hanya berlaku untuk jam pertama sesudah rilis; "
+               "sebagian besar gerak terjadi di menit-menit awal. Acak = 50%.")
+    render_sequence_result()
+    render_forex_extra_tests()
 
 
 def render_pair_test_table(ccys: List[str]) -> None:
@@ -1776,7 +2305,26 @@ def render_release_banner(radar: NewsRadar, ccys: Optional[List[str]] = None, on
             up = rule.polarity                    # arah mata uang bila angka DI ATAS perkiraan
             state, when = "pre", f"Sebelum rilis · {mins:.0f} mnt lagi"
             chips = f'<span class="qp-chip">Perkiraan {fc}</span><span class="qp-chip">Sebelumnya {esc(ev.previous_raw or "—")}</span>'
-            body = ('<div class="qp-rel-note"><b>Arah belum bisa ditebak (50/50)</b> — dua cara menebak sudah diuji dan '
+            plan = pre_release_plan(radar, i)
+            plan_html = ""
+            if plan and plan.get("big") is not None:
+                w_up = "menguat" if up > 0 else "melemah"
+                w_dn = "melemah" if up > 0 else "menguat"
+                extra = ""
+                if plan["n_same"] >= 2 and plan.get("combo") is not None:
+                    extra = (f'<li>{plan["n_same"]} data {esc(ccy)} keluar bersamaan — bila semuanya searah & kejutannya '
+                             f'besar → keyakinan <b>{plan["combo"]:.0f}%</b></li>')
+                freq = (f' Data ini memberi kejutan besar <b>{plan["freq_big"]:.0f}%</b> dari {plan["freq_n"]} rilis terakhir.'
+                        if plan.get("freq_big") is not None else "")
+                plan_html = (
+                    '<div class="qp-rel-note"><b>Rencana keyakinan sesudah angka keluar (teruji):</b><ul style="margin:4px 0 0 18px">'
+                    f'<li>Aktual ≥ <b>{esc(plan["hi"])}</b> (kejutan besar) → {esc(ccy)} {w_up} · keyakinan <b>{plan["big"]:.0f}%</b></li>'
+                    f'<li>Aktual ≤ <b>{esc(plan["lo"])}</b> (kejutan besar) → {esc(ccy)} {w_dn} · keyakinan <b>{plan["big"]:.0f}%</b></li>'
+                    f'<li>Aktual {esc(plan["band_lo"])}–{esc(plan["band_hi"])} (dekat perkiraan) → keyakinan hanya '
+                    f'<b>{plan["small"]:.0f}%</b> · lebih baik tidak ikut</li>{extra}</ul>'
+                    f'<div style="color:var(--qp-muted);font-size:.85em">Sebelum angka keluar arahnya tetap 50/50.{freq} '
+                    'Keyakinan = % arah jam pertama benar pada rilis serupa.</div></div>')
+            body = (plan_html + '<div class="qp-rel-note"><b>Arah belum bisa ditebak (50/50)</b> — dua cara menebak sudah diuji dan '
                     'tidak lolos. Siapkan dua skenario:</div><div class="qp-rel-grid">'
                     f'<div><div class="qp-rel-sub">Aktual &gt; {fc} → {esc(ccy)} {"menguat" if up > 0 else "melemah"}</div>'
                     f'{_move_rows(pairs, up, ccy, tag)}</div>'
@@ -1790,6 +2338,15 @@ def render_release_banner(radar: NewsRadar, ccys: Optional[List[str]] = None, on
                      f'<span class="qp-badge {"qp-badge-good" if d > 0 else "qp-badge-crit"}">{esc(ccy)} '
                      f'{"menguat" if d > 0 else "melemah"} · kejutan {signal_strength(i.bias)}</span>')
             body = f'<div class="qp-rel-grid qp-rel-one"><div>{_move_rows(pairs, d, ccy, tag)}</div></div>'
+            cf_ = release_confidence(radar, i)
+            if cf_:
+                word = "menguat" if cf_["dir"] > 0 else "melemah"
+                rs = "".join(f'<li>{"✔" if ok else "•"} {esc(t)}</li>' for ok, t in cf_["reasons"])
+                body += (f'<div class="qp-rel-note"><b>{esc(ccy)} {word} · keyakinan {cf_["hit"]:.0f}%</b> '
+                         f'<span style="color:var(--qp-muted)">(arah benar di jam pertama pada {cf_["n"]} rilis serupa, '
+                         f'rentang {cf_.get("lo", "—")}–{cf_.get("hi", "—")}%)</span><ul style="margin:4px 0 0 18px">{rs}</ul>'
+                         + (f'<div style="color:var(--qp-muted);font-size:.85em">{esc(" · ".join(cf_["notes"]))}</div>'
+                            if cf_["notes"] else "") + '</div>')
             foot = "<b>Biasanya sudah terjadi di menit pertama — jangan kejar.</b> Masuk setelah 1 jam: acak."
         elif ev.actual_raw:
             state, when = "flat", f"Sesudah rilis · {-mins:.0f} mnt lalu"
@@ -2232,6 +2789,15 @@ def render_news_radar() -> None:
                 'untuk driver & event berikutnya</span></div>', unsafe_allow_html=True)
     st.plotly_chart(build_strength_meter(radar, ccys, now), width="stretch", theme=None,
                     config={"displaylogo": False, "displayModeBar": False})
+    lines = []
+    for c in ccys:
+        for d in driver_reasons(radar, c, 1):
+            arrow = "▲" if d["word"] == "menguat" else "▼"
+            lines.append(f'<div class="qp-mean"><b>{esc(c)} {arrow} {esc(d["word"])}</b> — {esc(d["title"])}: '
+                         f'{esc(d["why"])} · <span style="color:var(--qp-muted)">{esc(d["conf"])}</span></div>')
+    if lines:
+        with st.expander(f"Alasan arah tiap mata uang ({len(lines)})", icon=":material/help:", expanded=True):
+            st.markdown("".join(lines), unsafe_allow_html=True)
 
     # ---- Pair Direction Signals ----
     st.markdown('<div class="qp-section"><h3>Arah pair dari berita</h3>'
@@ -2267,6 +2833,7 @@ def render_news_radar() -> None:
             )
 
     render_pair_test_table(ccys)
+    render_confidence_table()
 
     # ---- High Impact Calendar Table ----
     st.markdown('<div class="qp-section"><h3>Kalender berita penting</h3>'
@@ -2913,30 +3480,27 @@ def render_backtest_tab(enforce: bool, redistribute: bool) -> None:
 
 
 def render_edge_lab() -> None:
-    """Konfirmasi horizon pegang (Swing 20 hari vs Hold menengah 60 hari) — dijalankan lewat CLI. Info saja."""
-    section("Edge Lab · konfirmasi hold menengah (Jan 2027)",
-            "Uji pertama 21 Nov 2026: crypto 60 hari lolos, IDX 60 hari belum. Ide yang gugur sudah dihapus.")
-    st.code("venv\\Scripts\\python.exe edge_lab.py HORIZON IDX\n"
-            "venv\\Scripts\\python.exe edge_lab.py HORIZON CRYPTO", language="text")
+    """Batch uji Januari 2027 (dijalankan lewat CLI karena lama). Hasil hanya info sampai diputuskan saat pemeliharaan."""
+    section("Edge Lab · batch uji Januari 2027",
+            "Horizon 60 hari · insider · keluar cepat · crypto 4 jam · batch menu: radar saham kecil, radar crypto, "
+            "COT emas · berikutnya: 🌏 asing akumulasi & konfirmasi volume")
+    st.code("venv\\Scripts\\python.exe edge_lab.py HORIZON IDX CRYPTO\n"
+            "venv\\Scripts\\python.exe edge_lab.py INSIDER-DATA   (lama, bisa dilanjutkan)\n"
+            "venv\\Scripts\\python.exe edge_lab.py INSIDER\n"
+            "venv\\Scripts\\python.exe edge_lab.py EXIT IDX CRYPTO\n"
+            "venv\\Scripts\\python.exe edge_lab.py INTRADAY\n"
+            "venv\\Scripts\\python.exe edge_lab.py MENU   (GOLDCOT · CRYPTOFEES · SMALLCAP)\n"
+            "venv\\Scripts\\python.exe edge_lab.py NEXT   (FOREIGN · VOLCONF IDX CRYPTO)\n"
+            "venv\\Scripts\\python.exe edge_lab.py SQUEEZE   (🧨 short squeeze crypto)\n"
+            "venv\\Scripts\\python.exe edge_lab.py SQUEEZE-OOS   (konfirmasi 'tertinggal' 2021–2023)", language="text")
     data = edge_lab.load_saved()
-    if not data:
+    lines = edge_lab._summary_lines(data)
+    if not lines:
         st.markdown('<div class="qp-empty">Belum ada hasil — jalankan perintah di atas.</div>', unsafe_allow_html=True)
         return
-    keep = {h for h, _ in edge_lab.HORIZONS}
-    for cls in ("IDX", "CRYPTO"):
-        h = data.get(f"horizon_{cls}")
-        if not h:
-            continue
-        rows = [r for r in h["rows"] if r["horizon"] in keep]
-        st.markdown(f"**{BT_CLASSES.get(cls, cls)}**")
-        st.dataframe(pd.DataFrame([{
-            "Lama pegang": r["label"], "Hasil": r["verdict"], "Layak": "✅" if r["layak"] else "—",
-            "Q5 di atas median": f"{r['q5_beat']}%" if r.get("q5_beat") is not None else "—",
-            "Q1 di atas median": f"{r['q1_beat']}%" if r.get("q1_beat") is not None else "—",
-            "Q5 setelah biaya": f"{r['q5_net']:+.2f}%" if r.get("q5_net") is not None else "—",
-            "IC (CI90)": f"{r['mean_ic']} ({r['ci_lo']}…{r['ci_hi']})", "Periode +": r["folds"]}
-            for r in rows]), hide_index=True, width="stretch")
-        st.caption(h.get("rule", "") + f" · dihitung {str(h.get('computed', ''))[:10]}")
+    st.code("\n".join(lines), language="text")
+    st.caption("Syarat lolos tiap uji ditulis di edge_lab.py sebelum dijalankan. Hasil tidak mengubah aturan beli sampai "
+               "pemeliharaan Januari 2027 (lihat README → Perawatan).")
 
 
 # =============================================================================
@@ -3117,6 +3681,26 @@ def render_fundamental_tab() -> None:
     out = out.sort_values(["_rank", "Skor Kekuatan", "ROE %"], ascending=[True, False, False], na_position="last")
     only = st.session_state.get("f_only", True)
     shown = out[out["_pass"]] if only else out
+    top = out[out["Lolos"] == "✓"].head(5)
+    items = []
+    for _, r in top.iterrows():
+        def _f(v: Any, fmt: str) -> str:
+            return fmt.format(v).replace(".", ",") if pd.notna(v) else "—"
+        try:
+            hist_df, _ = load_history(r["_ticker"], "1d")
+        except Exception:  # noqa: BLE001
+            hist_df = None
+        items.append({"name": r["Ticker"], "badge": (str(r["Sektor"])[:24], "qp-badge-neutral"),
+                      "big": f"{r['Skor Kekuatan']:.0f}" if pd.notna(r["Skor Kekuatan"]) else "—",
+                      "big_sub": "Skor Kekuatan (timing)", "color": score_color(r["Skor Kekuatan"]) if pd.notna(r["Skor Kekuatan"]) else None,
+                      "why": [f"P/E {_f(r['P/E'], '{:.1f}')} · PBV {_f(r['PBV'], '{:.2f}')}",
+                              f"ROE {_f(r['ROE %'], '{:.0f}')}% · DER {_f(r['DER'], '{:.2f}')}",
+                              f"Dividen {_f(r['Div %'], '{:.1f}')}%"] + vol_line(hist_df, "IDX") + foreign_line(r["_ticker"]),
+                      "act": ("detail", r["_ticker"])})
+    render_top_cards("5 terkuat: lolos fundamental + timing terbaik",
+                     "Dari yang lolos semua filter (tanpa yang Skor Kekuatan Q1), diurutkan Skor Kekuatan lalu ROE. Filter "
+                     "fundamental belum teruji — cek laporan resmi sebelum investasi.", "no", items, "fund")
+    render_pick_evidence([(it["act"][1], it["name"], it["why"]) for it in items], "fund")
 
     n_pass = int(passed.sum())
     n_q1 = sum(1 for t in view.loc[passed, "ticker"] if v2s.get(t, {}).get("quintile") == 1)
@@ -3658,7 +4242,7 @@ def page_crypto_market() -> None:
 
 
 def page_forex_market() -> None:
-    page_market("FOREX")
+    page_fx_news()
 
 
 # ---------------------------------------------------------------------------
@@ -3739,6 +4323,7 @@ def render_lot_calculator(asset_class: str, entry: Optional[float] = None, stop:
 def page_calculator() -> None:
     page_header("Kalkulator lot", "Hitung ukuran posisi dari modal, risiko per posisi, harga masuk & stop loss",
                 eyebrow="Alat")
+    purpose("menentukan <b>berapa lot/unit</b> agar kerugian bila kena SL tetap sesuai batas risiko Anda.", "info")
     t1, t2, t3 = st.tabs(["Saham IDX", "Crypto", "Forex & emas"])
     with t1:
         render_lot_calculator("IDX", key="pc_idx")
@@ -3772,6 +4357,34 @@ STATUS_BADGE = {"Sinyal kuat": "qp-badge-good", "Butuh konfirmasi": "qp-badge-wa
                 "Netral": "qp-badge-neutral"}
 ANS_ICON = {"good": "✔", "bad": "✘", "neutral": "•", "missing": "?"}
 CIRCLED = "①②③④⑤⑥⑦⑧"
+
+
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=2)
+def cached_flow_recent(nonce: int) -> pd.DataFrame:
+    """Foreign flow 20 hari terakhir (untuk tag 🌏 asing akumulasi). Kosong bila BEI tidak bisa diakses."""
+    try:
+        hist, _ = idx_flow.load_flow_history(date.today() - timedelta(days=20))
+        return hist
+    except Exception:  # noqa: BLE001
+        return pd.DataFrame()
+
+
+def foreign_of(ticker: str) -> Optional[Dict[str, Any]]:
+    if not ticker.endswith(".JK"):
+        return None
+    try:
+        return idx_flow.foreign_accumulation(cached_flow_recent(st.session_state.nonce), ticker)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def foreign_line(ticker: str) -> List[str]:
+    fa = foreign_of(ticker)
+    if not fa:
+        return []
+    icon = {"akumulasi": "🌏", "distribusi": "⚠️"}.get(fa.get("state"), "•")
+    lbl = {"akumulasi": "Asing akumulasi · ", "distribusi": "Asing distribusi · "}.get(fa.get("state"), "")
+    return [f"{icon} {lbl}{idx_flow.foreign_text(fa)}"]
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=2)
@@ -4043,17 +4656,25 @@ def render_fin_panel(rep: Any) -> None:
                        f"utang bersih {_money(sm_.get('net_debt'), ccy)}", "Pinjaman bank + obligasi + pinjaman lain ÷ ekuitas", ""),
                       ("Free cash flow (YTD)", _money(sm_.get("fcf"), ccy), "arus kas operasi − capex", "", "")]
         st.markdown(_stat_grid(items), unsafe_allow_html=True)
-        qs = fin_report.quarterly(stmts)
+        qs = [q for q in fin_report.quarterly(stmts) if q.get("net_income") is not None][::-1][-8:]
         if qs:
-            df = pd.DataFrame([{"Kuartal": q["label"], ("Bunga bersih" if sm_.get("bank") else "Pendapatan"):
-                                _money(q.get("nii") if sm_.get("bank") else q.get("revenue"), ccy),
-                                "Laba bersih": _money(q.get("net_income"), ccy),
-                                "Laba vs kuartal sama tahun lalu": _pctx(q.get("net_income_yoy"), sign=True)} for q in qs])
-            st.dataframe(df, hide_index=True, width="stretch")
+            t = TOKENS
+            yoy = [q.get("net_income_yoy") for q in qs]
+            fig = go.Figure(go.Bar(
+                x=[q["label"] for q in qs], y=[q["net_income"] for q in qs],
+                marker_color=[t["good"] if (v or 0) > 0 else t["crit"] if (v or 0) < 0 else t["text_2"] for v in yoy],
+                text=[_pctx(v, sign=True) if v is not None else "" for v in yoy], textposition="outside",
+                hovertext=[f"{q['label']}: laba {_money(q['net_income'], ccy)} · vs kuartal sama tahun lalu "
+                           f"{_pctx(q.get('net_income_yoy'), sign=True)}" for q in qs], hoverinfo="text"))
+            _v2_bar_layout(fig, "Laba bersih per kuartal · label = vs kuartal sama tahun lalu (hijau naik, merah turun)")
+            fig.update_layout(height=260, margin=dict(l=10, r=10, t=40, b=30), showlegend=False)
+            fig.update_yaxes(showticklabels=False)
+            st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
         if sm_.get("bank"):
             st.caption("NPL tidak tersedia di file ini — lihat laporan publikasi bank. LDR konsolidasi bisa lebih tinggi "
                        "dari LDR bank saja (anak usaha dibiayai obligasi).")
         render_fin_peers(code, sm_)
+        render_holder_value(code, stmts, getattr(rep, "price", None))
 
 
 def render_fin_peers(code: str, sm_: Dict[str, Any]) -> None:
@@ -4081,9 +4702,13 @@ def render_fin_peers(code: str, sm_: Dict[str, Any]) -> None:
         st.caption("Belum ada data sesektor tersimpan — tekan tombol di atas.")
         return
     bank = bool(sm_.get("bank"))
+    val = research.peer_valuation([r["code"] for r in rows])
     table = []
     for r in rows:
+        v = val.get(r["code"], {})
         d = {"Kode": ("▶ " if r["code"] == code else "") + r["code"], "Periode": r.get("period", ""),
+             "PER": f"{v['pe']:.1f}×".replace(".", ",") if v.get("pe") else "—",
+             "PBV": f"{v['pbv']:.2f}×".replace(".", ",") if v.get("pbv") else "—",
              "Laba YTD vs thn lalu": _pctx(r.get("ni_yoy"), sign=True), "ROE": _pctx(r.get("roe_ann"))}
         if bank:
             d.update({"CASA": _pctx(r.get("casa")), "LDR": _pctx(r.get("ldr")), "NIM ±": _pctx(r.get("nim_est"), 2),
@@ -4094,7 +4719,228 @@ def render_fin_peers(code: str, sm_: Dict[str, Any]) -> None:
                       "Kas operasi ÷ laba": f"{r['cfo_ni']:.2f}×".replace(".", ",") if r.get("cfo_ni") is not None else "—"})
         table.append(d)
     st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
-    st.caption("Periode bisa berbeda antar-emiten bila laporan terbaru belum terbit. ROE & NIM disetahunkan.")
+    st.caption("Periode bisa berbeda antar-emiten bila laporan terbaru belum terbit. ROE & NIM disetahunkan. PER = harga ÷ "
+               "laba per saham 12 bulan; PBV = harga ÷ nilai buku per saham (harga dari data tersimpan aplikasi).")
+
+
+def render_holder_value(code: str, stmts: List[Dict[str, Any]], price: Any) -> None:
+    """Nilai untuk pemegang saham: dilusi (dari laporan BEI) & dividen (Yahoo). Info, belum teruji."""
+    st.markdown("**Nilai untuk pemegang saham** · riset jangka panjang, belum teruji")
+    dil = research.dilution(stmts)
+    if dil:
+        if dil["flag"]:
+            st.warning(f"Jumlah saham naik {dil['pct']:+.1f}% ({dil['from']} → {dil['to']}) — ada dilusi (right issue, "
+                       "waran, konversi atau ESOP). Laba per saham pemegang lama ikut terbagi.", icon=":material/call_split:")
+        elif dil["buyback"]:
+            st.caption(f"Jumlah saham turun {dil['pct']:+.1f}% ({dil['from']} → {dil['to']}) — saham ditarik (buyback).")
+        else:
+            st.caption(f"Jumlah saham relatif tetap ({dil['pct']:+.1f}% · {dil['from']} → {dil['to']}) — tidak ada dilusi berarti.")
+    px = float(price) if is_num(price) else None
+    dv = research.dividend_view(code, stmts, px)
+    c1, c2 = st.columns([3, 1.3], vertical_alignment="center")
+    if c2.button("Perbarui dividen" if dv else "Ambil riwayat dividen", key=f"div_{code}",
+                 icon=":material/payments:", width="stretch"):
+        try:
+            research.fetch_dividends(code)
+            dv = research.dividend_view(code, stmts, px)
+        except Exception as exc:  # noqa: BLE001
+            st.error("Gagal mengambil dividen: " + friendly_error(str(exc)))
+    if not dv:
+        c1.caption("Riwayat dividen belum diambil (Yahoo Finance, ±2 detik).")
+        return
+    c1.caption(f"Dividen 12 bulan terakhir Rp{dv['ttm']:,.0f}/saham".replace(",", ".")
+               + (f" · yield {_pctx(dv['yield'])}" if dv.get("yield") else "") + f" · sumber {dv['src']}")
+    if dv["rows"]:
+        st.markdown("Dividen per tahun: " + " · ".join(
+            f"**{r['year']}** Rp{r['dps']:,.0f}".replace(",", ".") + (f" ({_pctx(r['payout'], 0)} laba)" if r.get("payout") else "")
+            for r in dv["rows"][:5]))
+        st.caption("Rasio dividen = dividen yang dibayar di suatu tahun ÷ laba per saham tahun sebelumnya (laporan tahunan "
+                   "BEI) — perkiraan, karena dividen interim ikut dihitung di tahun bayarnya.")
+
+
+def _usd(v: Optional[float]) -> str:
+    if v is None:
+        return "—"
+    a = abs(v)
+    txt = (f"US${v / 1e9:,.1f} miliar" if a >= 1e9 else f"US${v / 1e6:,.1f} juta" if a >= 1e6 else f"US${v:,.0f}")
+    return txt.replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def render_coin_research(rep: Any, expanded: bool = False, title: str = "") -> None:
+    """Bedah koin: valuasi vs sekategori, adopsi (fees/revenue), catatan nilai token. Info, belum teruji."""
+    base = rep.code
+    cat = learn_content.CRYPTO_CATEGORY_OF.get(base)
+    peers = [c for c, k in learn_content.CRYPTO_CATEGORY_OF.items() if k == cat and c != base][:8]
+    label = f"Bedah koin{' ' + title if title else ''} · riset jangka panjang (belum teruji)"
+    box = st.container(border=True) if expanded else st.expander(label, icon=":material/biotech:")
+    with box:
+        if expanded:
+            section(label)
+        st.caption("Penyaring risiko & alasan, bukan sinyal beli — pegang crypto > 3 bulan belum terbukti untung "
+                   "(Edge Lab). Pertanyaan: produk apa & siapa penggunanya? suplai & unlock? mahal vs sekategori? "
+                   "dipakai (fees) atau hanya diperdagangkan? apa yang bisa menggagalkan? apakah sukses proyek "
+                   "mengalir ke token?")
+        data = research.coin_research(base, peers)
+        c1, c2 = st.columns([3, 1.3], vertical_alignment="center")
+        if c2.button("Perbarui data" if data else "Ambil data (CoinGecko + DefiLlama)", key=f"coin_res_{base}",
+                     icon=":material/download:", width="stretch"):
+            with st.spinner("Mengambil valuasi & fees…"):
+                data = research.coin_research(base, peers, refresh=True)
+        if not data:
+            c1.caption("Belum ada data tersimpan untuk koin ini.")
+        else:
+            c1.caption(f"Data {data['age_h']:.0f} jam lalu" + (" · gagal: " + "; ".join(data["errors"]) if data.get("errors") else ""))
+            mk = data.get("markets", {})
+            rows = []
+            for b in [base] + [p for p in peers if p in mk]:
+                m = mk.get(b)
+                if not m:
+                    continue
+                rows.append({"Koin": ("▶ " if b == base else "") + b, "Peringkat": m.get("rank"),
+                             "Market cap": _usd(m.get("mcap")), "FDV": _usd(m.get("fdv")),
+                             "FDV ÷ MC": f"{m['fdv_mc']:.2f}×".replace(".", ",") if m.get("fdv_mc") else "—",
+                             "% suplai beredar": _pctx(m.get("circ_pct")),
+                             "Harga 1 tahun": _pctx(m.get("chg_1y"), sign=True)})
+            if rows:
+                st.markdown(f"**Valuasi vs sekategori** · {esc(cat or 'tanpa kategori')}")
+                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+                st.caption("FDV ÷ MC tinggi (> 2×) = banyak token belum beredar → tekanan jual saat unlock.")
+            ad = data.get("adoption", {})
+            fees, rev = ad.get("dailyFees"), ad.get("dailyRevenue")
+            mc = (mk.get(base) or {}).get("mcap")
+            if fees or rev:
+                items = []
+                if fees:
+                    items.append(("Fees 30 hari", _usd(fees["30d"]), f"vs 30 hari sebelumnya {_pctx(fees.get('trend'), sign=True)}",
+                                  "Biaya yang dibayar pengguna · " + ", ".join(fees.get("entries", [])),
+                                  "good" if (fees.get("trend") or 0) > 0 else "crit" if (fees.get("trend") or 0) < -20 else ""))
+                if rev:
+                    items.append(("Revenue 30 hari", _usd(rev["30d"]), f"vs 30 hari sebelumnya {_pctx(rev.get('trend'), sign=True)}",
+                                  "Bagian fees yang diterima protokol / pemegang token", ""))
+                    if mc and rev["30d"] > 0:
+                        items.append(("MC ÷ revenue setahun", f"{mc / (rev['30d'] * 12):,.0f}×".replace(",", "."),
+                                      "mirip PER", "Market cap ÷ (revenue 30 hari × 12). Bandingkan dengan sekategori", ""))
+                st.markdown("**Adopsi** · DefiLlama", unsafe_allow_html=False)
+                st.markdown(_stat_grid(items), unsafe_allow_html=True)
+            else:
+                st.caption("Tidak ada data fees/revenue di DefiLlama untuk koin ini (umum untuk memecoin & token tanpa "
+                           "produk berbayar) — nilainya bergantung pada permintaan pasar saja.")
+        notes = research.load_notes()
+        txt = st.text_area("Catatan nilai token (manual)", value=notes.get(base, ""), key=f"coin_note_{base}",
+                           placeholder="Mis.: fee dibagi ke staker? buyback & burn? hanya token tata kelola?", height=80)
+        if txt != notes.get(base, "") and st.button("Simpan catatan", key=f"coin_note_save_{base}"):
+            research.save_note(base, txt)
+            st.toast("Catatan disimpan")
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def _cot_gold_cached(nonce: int) -> Dict[str, Any]:
+    return gold_cme.fetch_cot_gold()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _gc_price_cached(nonce: int) -> Optional[float]:
+    return gold_cme.futures_price()
+
+
+def render_gold_cme(expanded: bool = False) -> None:
+    """Panel emas gaya CME: COT hedge fund (otomatis), basis futures−MT, level opsi tempelan. Info, belum teruji."""
+    box = (st.container(border=True) if expanded else
+           st.expander("Panel emas · CME (COT, basis, level opsi) — info, belum teruji", icon=":material/workspace_premium:"))
+    with box:
+        cot = _cot_gold_cached(st.session_state.nonce)
+        if cot.get("ok"):
+            fmt = lambda v: f"{v:+,.0f}".replace(",", ".") if v is not None else "—"  # noqa: E731
+            st.markdown(_stat_grid([
+                (f"Net {cot['kind'].split(' (')[0]}", f"{cot['net']:,.0f}".replace(",", "."), f"laporan {cot['date']}",
+                 "Posisi beli − jual hedge fund di futures emas COMEX (CFTC, rilis tiap Jumat untuk data Selasa)", ""),
+                ("Perubahan 1 minggu", fmt(cot.get("chg_1w")), "kontrak", "", ""),
+                ("Perubahan 4 minggu", fmt(cot.get("chg_4w")), cot["reading"], "",
+                 "good" if (cot.get("chg_4w") or 0) > 0 else "crit" if (cot.get("chg_4w") or 0) < 0 else "")]),
+                unsafe_allow_html=True)
+        else:
+            st.caption(f"COT tidak bisa diambil: {cot.get('error', '—')}")
+        saved = gold_cme.load_levels()
+        fut = _gc_price_cached(st.session_state.nonce)
+        c1, c2, c3 = st.columns([1.2, 1.2, 1.6], vertical_alignment="bottom")
+        c1.metric("Futures emas GC (bulan aktif)", f"{fut:,.1f}".replace(",", "#").replace(".", ",").replace("#", ".")
+                  if fut else "—", help="Harga ini juga dipakai chart XAUUSD di aplikasi")
+        mt = c2.number_input("Harga XAUUSD di MetaTrader Anda", min_value=0.0, value=float(saved.get("mt_price") or 0.0),
+                             step=0.1, format="%.1f", key="gold_mt_price")
+        basis = (fut - mt) if fut and mt else None
+        c3.markdown(f"**Basis:** {basis:+.1f} poin".replace(".", ",") if basis is not None else
+                    "**Basis:** isi harga MT Anda", help="Setiap strike CME dikurangi basis = level di MetaTrader Anda")
+        txt = st.text_area("Tempel level opsi dari QuikStrike (satu baris per strike: strike, Call OI, Put OI)",
+                           value=saved.get("text", ""), height=110, key="gold_levels_txt",
+                           placeholder="3600 554 521\n3650 175 151\n3675 139 162\n3700 300 266")
+        e1, e2 = st.columns([2, 1], vertical_alignment="bottom")
+        expiry = e1.selectbox("Kedaluwarsa opsi", ["0 DTE (hari ini)", "Mingguan", "Bulanan"], key="gold_exp",
+                              index=["0 DTE (hari ini)", "Mingguan", "Bulanan"].index(saved.get("expiry", "0 DTE (hari ini)"))
+                              if saved.get("expiry") in ("0 DTE (hari ini)", "Mingguan", "Bulanan") else 0)
+        if e2.button("Simpan & gambar di chart", key="gold_save", width="stretch", icon=":material/save:"):
+            saved = gold_cme.save_levels(txt, mt or None, expiry)
+            st.toast(f"{len(saved['rows'])} strike disimpan")
+        rows = gold_cme.parse_levels(txt)
+        summ = gold_cme.summarize_levels(rows, fut, basis)
+        if summ:
+            items = []
+            for r in summ["top"]:
+                lvl = r["mt"] if r.get("mt") is not None else r["strike"]
+                items.append((f"Strike {r['strike']:,.0f}".replace(",", "."),
+                              f"{lvl:,.1f}".replace(",", "#").replace(".", ",").replace("#", "."),
+                              f"{r['total']:,.0f} kontrak · {r['dom']}".replace(",", "."),
+                              f"{'Harga MT (strike − basis)' if r.get('mt') is not None else 'Harga futures (isi harga MT untuk konversi)'}"
+                              f" · {r['side']} · Call {r['call']:,.0f} / Put {r['put']:,.0f}", ""))
+            st.markdown(_stat_grid(items), unsafe_allow_html=True)
+            mp = summ.get("max_pain_mt") if summ.get("max_pain_mt") is not None else summ.get("max_pain")
+            mp_txt = (f"Max pain {mp:,.1f}".replace(",", "#").replace(".", ",").replace("#", ".") + " · ") if mp else ""
+            st.caption(mp_txt + f"Rasio Put/Call {summ['pcr']:.2f}".replace(".", ",") + " · tersimpan " + str(saved.get("date", "—"))
+                       + " · level 4 strike terbesar & max pain digambar di chart XAUUSD (≤ 3 hari).")
+        st.caption("Belum teruji: data opsi per strike historis berbayar, jadi klaim 'magnet' / 'atap' tidak bisa dibuktikan. "
+                   "Pakai sebagai peta level, bukan sinyal. Uji COT → emas (Des 2026, 1.060 laporan sejak 2006): hedge fund "
+                   "menambah beli TIDAK terbukti mendahului emas naik (selisih +0,4% per 20 hari, rentang memuat 0).")
+
+
+def render_fx_macro(rep: Any) -> None:
+    """Rapor ekonomi dua mata uang pair: suku bunga, inflasi, suku bunga riil. Info, belum teruji."""
+    pair = str(rep.code)
+    base, quote = pair[:3], pair[3:6]
+    with st.expander("Rapor ekonomi · riset (belum teruji)", icon=":material/account_balance:"):
+        manual = (cbe._read_cache().get("BI") or {}).get("manual") or {}
+        cb = _safe_call(cached_cb_snapshot, st.session_state.nonce, str(manual.get("saved", "")))
+        rows = research.fx_scorecard([c for c in (base, quote) if c in research.CCY_AREA], cb)
+        c1, c2 = st.columns([3, 1.3], vertical_alignment="center")
+        age = rows[0].get("cpi_age_h") if rows else None
+        if c2.button("Perbarui inflasi" if age is not None else "Ambil inflasi (OECD)", key=f"cpi_{pair}",
+                     icon=":material/download:", width="stretch"):
+            with st.spinner("Mengambil inflasi…"):
+                res = research.fetch_cpi()
+            if res.get("errors") and not res.get("cpi"):
+                st.error("Gagal: " + "; ".join(f"{k}: {v}" for k, v in res["errors"].items()))
+            rows = research.fx_scorecard([c for c in (base, quote) if c in research.CCY_AREA], cb)
+            age = 0.0
+        if base == "XAU":
+            c1.caption("Emas tidak punya suku bunga — yang relevan suku bunga riil USD: naik = biasanya menekan emas.")
+        if not rows:
+            return
+        c1.caption("Suku bunga dari menu Bank sentral; inflasi tahunan dari OECD"
+                   + (f" ({age:.0f} jam lalu)" if age is not None else " — belum diambil"))
+        items = []
+        for r in rows:
+            infl = ((_pctx(r.get("cpi")) + f" ({r['cpi_period']}{', lama' if r.get('cpi_stale') else ''}"
+                     + (f", {r['cpi_trend']}" if r.get("cpi_trend") else "") + ")") if r.get("cpi") is not None
+                    else "inflasi tidak tersedia")
+            real = r.get("real")
+            items.append((f"{r['ccy']} · {r.get('bank') or 'bank sentral'}",
+                          f"riil {_pctx(real, 1, sign=True)}" if real is not None else _pctx(r.get("rate"), 2),
+                          f"bunga {_pctx(r.get('rate'), 2)} · inflasi {infl}",
+                          "Suku bunga riil = suku bunga kebijakan − inflasi tahunan. Perubahan terakhir: "
+                          + (r.get("last_change") or "—"),
+                          "good" if (real or 0) > 1 else "crit" if real is not None and real < 0 else ""))
+        st.markdown(_stat_grid(items), unsafe_allow_html=True)
+        line = research.pair_reading(base, quote, rows)
+        if line:
+            st.caption(line)
 
 
 def report_decision(rep: Any) -> Any:
@@ -4102,29 +4948,115 @@ def report_decision(rep: Any) -> Any:
     return assess(rep.ticker, rep.asset_class, r=rep.timing.get("r"), conf=rep.timing.get("conf"))
 
 
+def _pillar_light(step: Any) -> Tuple[str, str, str]:
+    """(ikon, kelas badge, keterangan singkat) satu pilar untuk baris konfluensi."""
+    if not getattr(step, "available", True):
+        return "?", "qp-badge-neutral", "tanpa data"
+    sc = step.score
+    if step.key == "redflag":
+        return (("✅", "qp-badge-good", "aman") if sc >= 75 else ("⚠", "qp-badge-warn", "perhatikan") if sc >= 50
+                else ("✖", "qp-badge-crit", "red flag"))
+    return (("✅", "qp-badge-good", "mendukung") if sc >= 75 else ("•", "qp-badge-neutral", "netral") if sc >= 50
+            else ("✖", "qp-badge-crit", "lemah"))
+
+
+def _short(text: str, n: int = 110) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
+def summary_html(rep: Any, d: Any) -> str:
+    """Ringkasan terarah: keputusan · lampu konfluensi · 3 pendukung · 3 pelemah · data kosong · langkah."""
+    noun = dc.NOUN.get(d.asset_class, "aset")
+    color = TOKENS[KIND_COLOR[rep.verdict_kind]]
+    # baris lampu: timing (teruji) dulu, lalu pilar 6 langkah
+    t_cls = d.badge_class
+    t_txt = (f"Q{d.quintile} · {d.pct:.0f}" if d.pct is not None and d.quintile is not None else "belum teruji")
+    chips = [f'<span class="qp-badge {t_cls}" title="Skor Kekuatan — satu-satunya yang teruji">Timing · {esc(t_txt)}</span>']
+    if d.konf_tier:
+        chips.append(f'<span class="qp-badge {"qp-badge-good" if d.konf_tier == "tinggi" else "qp-badge-neutral"}" '
+                     f'title="Konfluensi = pemecah seri di antara kandidat">Konfluensi {esc(d.konf_tier)}</span>')
+    for key in list(rep.order) + (["redflag"] if "redflag" not in rep.order else []):
+        stp = rep.steps.get(key)
+        if stp is None:
+            continue
+        ico, cls, word = _pillar_light(stp)
+        name = stp.title.split(" — ")[0]
+        chips.append(f'<span class="qp-badge {cls}" title="{esc(word)} · {stp.score}/100">{ico} {esc(name)}</span>')
+    # pendukung & pelemah
+    pros: List[str] = []
+    if d.is_candidate and d.calib and d.calib.get("beat") is not None:
+        pros.append(f"Timing teruji Q{d.quintile}: {d.calib['beat']:.0f}% kali di atas median {noun} lain dalam "
+                    f"{d.calib.get('horizon', 20)} hari (acak = 50%)")
+    cons: List[str] = []
+    missing: List[str] = []
+    for key in rep.order:
+        stp = rep.steps.get(key)
+        if stp is None:
+            continue
+        if not getattr(stp, "available", True):
+            missing.append(stp.title.split(" — ")[0])
+            continue
+        for a_ in stp.answers:
+            txt = _short(re.sub(r"\s*\([^)]*\)", "", f"{a_.q.rstrip('?')}: {a_.a}"))
+            if a_.tone == "good" and len(pros) < 3:
+                pros.append(txt)
+            elif a_.tone == "bad" and len(cons) < 3:
+                cons.append(txt)
+    for rk in sorted(rep.risks, key=lambda r: {"besar": 0, "minor": 1}.get(r.level, 9)):
+        if rk.level in ("besar", "minor") and len(cons) < 3:
+            cons.append(("⛔ " if rk.level == "besar" else "") + _short(f"{rk.category}: {rk.finding}"))
+    if d.quintile == 1:
+        cons.insert(0, "Timing teruji: Q1 — kelompok yang historis paling tertinggal")
+    lst = lambda items, empty: ("".join(f"<li>{esc(x)}</li>" for x in items[:3])  # noqa: E731
+                                or f'<li style="color:var(--qp-muted)">{empty}</li>')
+    fit = dc.style_fit(d)
+    fit_txt = " · ".join(lbl for lbl, _ in fit[:2]) if fit else ""
+    rec = dc.reconcile(d, rep.verdict_kind, rep.grade)
+    meta = " · ".join(f"{k} {v}" for k, v in rep.metrics.items() if str(v).strip() not in ("", "—"))[:160]
+    return (
+        f'<div class="qp-hero" style="margin-bottom:10px">'
+        f'<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">'
+        f'<div><div class="qp-hero-label">{esc(rep.code)} · {esc(rep.name)}{tip("Keputusan")}</div>'
+        f'<div style="margin:8px 0 6px"><span class="qp-badge {d.badge_class}" style="font-size:1.05rem;padding:7px 14px">'
+        f'{esc(d.label)}</span></div>'
+        f'<div class="qp-mean" style="margin:0">{esc(meta)}</div></div>'
+        f'<div style="text-align:right"><div class="qp-hero-label">Alasan{tip("Grade alasan")}</div>'
+        f'<div style="font-size:1.6rem;font-weight:700;color:{color}">{esc(rep.grade)}</div>'
+        f'<div style="font-size:.78rem;color:var(--qp-muted)">{esc(rep.verdict)}</div></div></div>'
+        f'<div style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px">{"".join(chips)}</div>'
+        f'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-top:10px">'
+        f'<div><div style="font-weight:600;color:var(--qp-good-text)">✔ Mendukung</div>'
+        f'<ul style="margin:4px 0 0 18px;padding:0">{lst(pros, "Belum ada alasan kuat")}</ul></div>'
+        f'<div><div style="font-weight:600;color:var(--qp-crit-text)">✖ Melemahkan / risiko</div>'
+        f'<ul style="margin:4px 0 0 18px;padding:0">{lst(cons, "Tidak ada temuan negatif")}</ul></div></div>'
+        + (f'<div class="qp-mean" style="color:var(--qp-muted);margin-top:8px">Tanpa data (cek manual): '
+           f'{esc(", ".join(missing))}</div>' if missing else "")
+        + f'<div class="qp-mean" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--qp-border)">'
+          f'<b>→ Langkah:</b> {esc(d.action)}'
+        + (f'<br><b>Cocok untuk:</b> {esc(fit_txt)}' if fit_txt else "")
+        + (f'<br><span style="color:var(--qp-muted)">{esc(rec)}</span>' if rec else "")
+        + "</div></div>")
+
+
 def render_stock_report(rep: Any, show_open: bool = True, d: Any = None, show_decision: bool = True) -> None:
-    """Keputusan (teruji) di atas, lalu laporan 6 langkah sebagai alasan & risiko (Saham IDX, Crypto, Forex swing)."""
+    """Ringkasan terarah di atas; rincian 6 langkah, laporan resmi & riset dilipat di bawahnya."""
     d = d or report_decision(rep)
     color = TOKENS[KIND_COLOR[rep.verdict_kind]]
-    tags = "".join(f'<span class="qp-badge {TAG_CLASS.get(tone, "qp-badge-neutral")}">{esc(txt)}</span>'
-                   for txt, tone in rep.tags if not str(txt).startswith("Skor Kekuatan"))
-    if show_decision:
-        st.markdown(decision_html(d), unsafe_allow_html=True)
-    rec = dc.reconcile(d, rep.verdict_kind, rep.grade)
-    if rec:
-        st.markdown(f'<div class="qp-summary">{esc(rec)}</div>', unsafe_allow_html=True)
-    st.markdown(
-        f'<div class="qp-rep-head"><div class="qp-rep-grade" style="color:{color};border-color:{color}">'
-        f'{esc(rep.grade)}</div><div><div class="qp-rep-title">{esc(rep.code)} · {esc(rep.name)}</div>'
-        f'<div class="qp-rep-sub">{esc(rep.sector)} · Alasan &amp; risiko (6 langkah){tip("Grade alasan")}: '
-        f'<b style="color:{color}">grade {esc(rep.grade)} · {esc(rep.verdict)}</b>'
-        f'<span style="color:var(--qp-muted)"> · bobot belum teruji</span></div>'
-        f'<div class="qp-rep-tags">{tags}</div></div></div>',
-        unsafe_allow_html=True)
-    st.markdown(_stat_grid([(k, v, "", "", "") for k, v in rep.metrics.items()]), unsafe_allow_html=True)
+    st.markdown(summary_html(rep, d), unsafe_allow_html=True)
     render_learn_guide(rep)
     if rep.asset_class == "IDX":
         render_fin_panel(rep)
+    elif rep.asset_class == "CRYPTO":
+        render_coin_research(rep)
+    elif rep.asset_class == "FOREX":
+        render_fx_macro(rep)
+        if str(rep.code).upper().startswith("XAU"):
+            render_gold_cme()
+    if not st.toggle("Tampilkan rincian 6 langkah (jawaban, sumber, tabel risiko)",
+                     key=f"rep_detail_{rep.asset_class}_{rep.code}"):
+        _report_actions(rep, show_open)
+        return
     for n, key in enumerate(rep.order[:4], start=1):
         st.markdown(_step_html(n, rep.steps[key]), unsafe_allow_html=True)
         if key == "insider":
@@ -4133,7 +5065,6 @@ def render_stock_report(rep: Any, show_open: bool = True, d: Any = None, show_de
             render_unlock_form(rep)
     st.markdown(_step_html(5, rep.steps["redflag"]), unsafe_allow_html=True)
     st.markdown(_risk_table_html(rep.risks), unsafe_allow_html=True)
-
     bars = "".join(
         f'<div class="qp-wbar"><span>{esc(rep.steps[k].title)}</span><div class="qp-wbar-track">'
         f'<div class="qp-wbar-fill qp-step-{rep.steps[k].tone}" style="width:{rep.steps[k].score}%"></div></div>'
@@ -4143,8 +5074,6 @@ def render_stock_report(rep: Any, show_open: bool = True, d: Any = None, show_de
         bars += (f'<div class="qp-step-note">Dinilai dari {rep.coverage}/100 bobot — {esc(", ".join(rep.missing))} '
                  f'tanpa data, bobotnya dibagi proporsional ke faktor lain (bukan dihitung 0).</div>')
     checks = "".join(f'<div>{"✔" if ok else "✘"} {esc(t)}</div>' for t, ok in rep.checks)
-    timing = (f"Keputusan (teruji): {d.label}" if d.asset_class in dc.TESTED_CLASSES
-              else (rep.timing_text or "Keputusan: belum ada alat teruji untuk pasar ini"))
     ups = "".join(f"<li>{esc(u)}</li>" for u in rep.upgrades[:5])
     st.markdown(
         f'<div class="qp-step qp-step-good"><div class="qp-step-head"><div class="qp-step-num">6</div>'
@@ -4152,10 +5081,13 @@ def render_stock_report(rep: Any, show_open: bool = True, d: Any = None, show_de
         f'<div class="qp-step-score"><b style="color:{color}">{esc(rep.grade)}</b><small> grade</small></div></div>'
         f'<div class="qp-step-body">{bars}<div class="qp-rep-verdict qp-verdict-{rep.verdict_kind}">'
         f'<span class="v" style="color:{color}">{esc(rep.verdict)} · {esc(rep.grade)}</span>'
-        f'<div class="qp-checks">{checks}</div><div style="margin-top:6px">{esc(timing)}</div>'
-        f'<div style="margin-top:6px">{esc(rep.plan)}</div></div>'
+        f'<div class="qp-checks">{checks}</div><div style="margin-top:6px">{esc(rep.plan)}</div></div>'
         + (f'<div class="qp-step-note"><b>Naik kelas bila:</b><ul>{ups}</ul></div>' if ups else "")
         + '</div></div>', unsafe_allow_html=True)
+    _report_actions(rep, show_open)
+
+
+def _report_actions(rep: Any, show_open: bool) -> None:
     c1, c2 = st.columns(2)
     in_wl = rep.code in srp.load_watchlist()
     if c1.button("Sudah di watchlist" if in_wl else "Simpan ke watchlist", key=f"wl_{rep.asset_class}_{rep.code}",
@@ -4460,35 +5392,118 @@ def render_sector_map(shared: Dict[str, Any]) -> None:
                "net beli/jual asing 20 hari bursa terakhir — informasi, belum terbukti sebagai sinyal.")
 
 
+MARKET_PURPOSE = {
+    "IDX": "memilih saham besar untuk <b>swing ±20 hari bursa</b> (±1 bulan). Pilih kode dengan Skor Kekuatan Q5 "
+           "(teruji walk-forward), masuk di harga pembukaan, SL 1,5×ATR. Bukan untuk investasi tahunan "
+           "(→ Investasi / fundamental) atau saham kecil (→ Radar).",
+    "CRYPTO": "memilih koin besar untuk <b>swing ±20 hari</b> atau <b>hold ±60 hari</b> (keduanya lolos uji; 60 hari "
+              "baru uji pertama). Skor Kekuatan Q5 = kandidat terkuat. Bukan untuk main cepat harian (4 jam gagal uji).",
+}
+
+
+def render_fx_news_top(n: int = 3) -> None:
+    """Pair yang arah jam pertamanya paling sering benar (hanya yang terbukti: batas bawah CI95 > 50%)."""
+    pairs = (load_pair_tests().get("pairs") or {})
+    tag_name = {"JOBS": "tenaga kerja", "RATE": "suku bunga", "CPI": "inflasi", "GDP": "PDB", "PMI": "PMI"}
+    ok = [(p, r) for p, r in pairs.items() if (r.get("post") or {}).get("verdict") == "TERBUKTI"]
+    ok.sort(key=lambda x: x[1]["post"]["hit"], reverse=True)
+    items = []
+    for p, r in ok[:n]:
+        best = list((r.get("post_by_event") or {}).items())[:2]
+        items.append({"name": f"{p[:3]}/{p[3:]}", "big": f"{r['post']['hit']:.0f}%", "big_sub": "arah benar jam pertama",
+                      "color": "var(--qp-good-text)",
+                      "why": ([f"paling jelas saat data {', '.join(tag_name.get(k, k.lower()) for k, _ in best)}"] if best else [])
+                      + [f"{r.get('events', 0)} rilis diuji", "masuk sesudah angka keluar, keluar dalam 1 jam"],
+                      "act": ("detail", f"{p}=X" if p != "XAUUSD" else "XAUUSD")})
+    render_top_cards(f"{n} pair paling bisa diandalkan saat rilis",
+                     "Urut dari persentase arah benar di jam pertama sesudah rilis (hanya yang terbukti). Sebelum rilis "
+                     "tetap 50/50.", "ok", items, "fxnews")
+
+
+def page_fx_news() -> None:
+    page_header("Main berita", "Saat angka ekonomi rilis → arah mata uang di jam pertama", eyebrow="Forex & emas")
+    purpose("masuk cepat <b>sesudah</b> angka rilis keluar (jam pertama). Teruji: arah benar ±62–72% selama 1 jam, "
+            "lalu acak; keyakinan naik bila kejutan besar & beberapa data searah. Sebelum rilis = 50/50 — yang "
+            "tampil hanya skenario, jangan menebak.", "ok")
+    section("Kondisi pasar")
+    render_market_strip("FOREX")
+    release_banner_fragment()
+    _safe(render_fx_news_top, "Pair teratas")
+    render_pair_test_table(["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"])
+    render_confidence_table()
+    if PAGES.get("calendar") is not None:
+        st.page_link(PAGES["calendar"], label="Kalender lengkap & bank sentral", icon=":material/event:")
+
+
+def page_fx_swing() -> None:
+    page_header("Swing konteks", "COT · bank sentral · DXY & risiko · retail → arah pair beberapa hari–minggu",
+                eyebrow="Forex & emas")
+    purpose("membaca <b>latar belakang</b> pair (siapa yang condong beli/jual, arah suku bunga) sebelum ambil posisi "
+            "beberapa hari. Belum ada gaya forex yang lolos uji (carry & tren gagal) — pakai sebagai konteks, "
+            "porsi kecil.", "no")
+    section("Kondisi pasar")
+    render_market_strip("FOREX")
+    top = st.container()
+    section("Analisa & bandingkan", "COT · bank sentral · DXY & risiko · retail · risiko → skor (belum teruji)")
+    reports, _shared = render_analysis("FOREX", default=FX_DEFAULT)
+    with st.expander("Watchlist Forex", icon=":material/bookmarks:"):
+        render_watchlist("FOREX")
+    if reports:
+        decs = {x.code: report_decision(x) for x in reports}
+        ranked = sorted(reports, key=lambda x: (decs[x.code].sort_key, x.total), reverse=True)[:3]
+        items = [{"name": x.code, "badge": (f"Grade {x.grade}", "qp-badge-neutral"), "big": f"{x.total:.0f}",
+                  "big_sub": "skor 6 langkah", "color": score_color(x.total),
+                  "why": [_short(getattr(x, "verdict", "") or "", 90)] if getattr(x, "verdict", "") else [],
+                  "act": ("detail", x.ticker)} for x in ranked]
+        with top:
+            render_top_cards("3 pair dengan konteks terkuat", "Urut dari skor 6 langkah (COT, bank sentral, DXY, retail, "
+                             "teknikal). Konteks swing forex belum lolos uji — porsi kecil. Konfirmasi volume tidak dipakai: "
+                             "forex tidak punya volume terpusat (angka volume Yahoo kosong/tidak mewakili pasar).", "no", items, "fxswing")
+
+
+def page_gold() -> None:
+    page_header("Panel emas CME", "COT hedge fund (CFTC) · basis futures vs spot · level opsi yang Anda tempel",
+                eyebrow="Forex & emas")
+    purpose("melihat <b>posisi pemain besar di emas</b> (hedge fund di COMEX) dan level opsi penting sebagai garis di "
+            "chart XAUUSD. Info pendukung: uji COT→emas (Des 2026) tidak terbukti sebagai sinyal arah.", "no")
+    _safe(lambda: render_gold_cme(expanded=True), "Panel emas")
+    st.caption("Analisa lengkap XAUUSD (chart dengan garis level opsi): buka Swing konteks atau Detail aset.")
+
+
+def page_coin() -> None:
+    page_header("Bedah koin", "Valuasi vs sekategori · dipakai (fees) atau hanya diperdagangkan · suplai & unlock",
+                eyebrow="Crypto · fundamental")
+    purpose("riset <b>jangka panjang</b> satu–beberapa koin: produknya dipakai atau tidak, mahal vs sekategori, risiko "
+            "unlock/FDV. Penyaring risiko & alasan, bukan sinyal beli — hold > 3 bulan belum terbukti untung.", "no")
+    st.session_state.setdefault("coin_codes", "ETH, SOL")
+    raw = st.text_input("Kode koin (pisahkan koma)", key="coin_codes", placeholder="mis. ETH, SOL, LINK")
+    codes = []
+    for c in re.split(r"[,\s]+", raw.upper()):
+        c = c.split("/")[0].replace("-USD", "").replace("USDT", "").strip()
+        if c and c not in codes:
+            codes.append(c)
+    if not codes:
+        st.markdown('<div class="qp-empty">Ketik kode koin, mis. <b>ETH</b>.</div>', unsafe_allow_html=True)
+        return
+    for c in codes[:6]:
+        _safe(lambda c=c: render_coin_research(SimpleNamespace(code=c), expanded=len(codes) == 1, title=c), f"Bedah {c}")
+
+
 def page_market(asset_class: str) -> None:
     title, sub = MARKETS[asset_class]
-    page_header(title, sub, eyebrow="Pasar")
+    page_header(title, sub, eyebrow={"IDX": "Saham IDX · swing", "CRYPTO": "Crypto · swing & hold"}.get(asset_class, "Pasar"))
+    purpose(MARKET_PURPOSE[asset_class], "ok")
     section("Kondisi pasar")
     render_market_strip(asset_class)
-
-    if asset_class == "FOREX":
-        t_fast, t_swing = st.tabs(["Main cepat · berita", "Swing · 6 langkah"])
-        with t_fast:
-            st.markdown('<div class="qp-summary">Teruji: saat angka rilis keluar, arah mata uang benar ±62–72% '
-                        '<b>dalam 1 jam pertama</b>, lalu acak. Sebelum rilis = 50/50. Pakai untuk masuk cepat '
-                        'sesudah angka keluar, jangan dikejar.</div>', unsafe_allow_html=True)
-            release_banner_fragment()
-            render_pair_test_table(["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"])
-            if PAGES.get("calendar") is not None:
-                st.page_link(PAGES["calendar"], label="Kalender lengkap & bank sentral", icon=":material/event:")
-        with t_swing:
-            section("Analisa & bandingkan", "COT · bank sentral · DXY & risiko · retail · risiko → skor (belum teruji)")
-            render_analysis("FOREX", default=FX_DEFAULT)
-            section("Watchlist Forex")
-            render_watchlist("FOREX")
-        return
+    _safe(lambda: render_class_picks(asset_class, "Pilihan terkuat hari ini"), "Pilihan terkuat")
 
     if asset_class == "CRYPTO":
         _snapshot_started(date.today().isoformat())
     section("Analisa & bandingkan", "Kerangka 6 langkah untuk 1–6 kode sekaligus")
     reports, shared = render_analysis(asset_class)
-    section("Watchlist " + title)
-    render_watchlist(asset_class)
+    n_wl = sum(1 for w in (srp.load_watchlist() or {}).values() if w.get("asset", "IDX") == asset_class)
+    with st.expander(f"Watchlist {title} ({n_wl})", icon=":material/bookmarks:"):
+        render_watchlist(asset_class)
     section("Peringkat cepat", "Saring ±25 aset dengan Skor Kekuatan (teruji), lalu kirim ke Analisa & bandingkan")
     rk = f"rank_open_{asset_class}"
     if not st.session_state.get(rk):
@@ -4501,8 +5516,8 @@ def page_market(asset_class: str) -> None:
             st.rerun()
         render_quick_ranking(asset_class)
     if asset_class == "IDX":
-        section("Peta sektor", "Ke mana model teruji & dana asing condong (universe ±100 saham besar)")
-        render_sector_map(shared if shared.get("fund") is not None else {})
+        with st.expander("Peta sektor · ke mana model teruji & dana asing condong", icon=":material/grid_view:"):
+            render_sector_map(shared if shared.get("fund") is not None else {})
 
 
 def page_learn() -> None:
@@ -4514,6 +5529,8 @@ def page_learn() -> None:
 def page_watchlist() -> None:
     page_header("Watchlist", "Semua aset yang Anda pantau — skor awal vs sekarang, dan syarat naik kelas",
                 eyebrow="Pasar")
+    purpose("memantau aset yang sudah Anda simpan: skor saat disimpan vs sekarang, dan syarat apa yang belum "
+            "terpenuhi sebelum layak dibeli.", "info")
     render_watchlist(None)
 
 
@@ -4533,6 +5550,8 @@ def _safe(fn: Any, name: str, *args: Any) -> None:
 def page_overview() -> None:
     page_header("Ringkasan pasar", f"Kondisi global & kandidat teratas · {datetime.now(WITA):%d %b %Y, %H:%M} WITA",
                 eyebrow="QuantPulse")
+    purpose("titik mulai harian: kondisi global, <b>pilihan terkuat</b> (hanya saringan yang teruji) dan arah tiap "
+            "pasar. Pilih menu pasar di samping sesuai tujuan Anda.", "ok")
     try:
         with st.spinner("Memuat data makro global…"):
             snapshot = cached_macro_snapshot(st.session_state.nonce)
@@ -4540,9 +5559,7 @@ def page_overview() -> None:
     except Exception as exc:  # get_macro_snapshot tidak seharusnya raise; safety net UI
         st.error(f"Indikator pasar gagal dimuat: {friendly_error(exc)}")
     release_banner_fragment(key_only=True)
-    tf = current_timeframe()
-    results = get_screen_results(tf, SETTINGS["enforce"], SETTINGS["redistribute"])
-    _safe(render_top_opportunities, "Kandidat teratas", results, tf)
+    _safe(render_best_picks, "Pilihan terkuat")
     section("Kondisi tiap pasar", "Ringkasan pilar kondisi pasar · klik untuk analisa lengkap")
     cols = st.columns(3, gap="medium")
     macro = macro_now()
@@ -4575,30 +5592,236 @@ def page_detail() -> None:
     target = st.session_state.inspect
     page_header(target["ticker"] if target else "Detail aset",
                 "Skor, rencana transaksi, chart & berita untuk satu aset", eyebrow="Detail aset")
+    purpose("memeriksa <b>satu kode</b> apa pun (saham, crypto, forex) secara lengkap: chart, rencana masuk/SL, "
+            "berita. Status uji mengikuti pasarnya.", "info")
     render_search("detail")
     render_deep_dive(current_timeframe(), SETTINGS["enforce"], SETTINGS["redistribute"])
 
 
 def page_fundamental() -> None:
-    page_header("Fundamental", "Cari saham IDX murah & sehat, lalu pakai Skor Kekuatan untuk timing masuk", eyebrow="Saham IDX")
+    page_header("Investasi / fundamental", "Cari saham IDX murah & sehat, lalu pakai Skor Kekuatan untuk timing masuk",
+                eyebrow="Saham IDX · investasi")
+    purpose("menyaring saham untuk <b>investasi bulanan–tahunan</b>: laba, utang, valuasi (PER/PBV) vs sektor, dividen. "
+            "Penyaring kualitas, belum teruji sebagai pemilih untung — timing masuk tetap pakai Skor Kekuatan.", "no")
     _safe(render_fundamental_tab, "Fundamental")
 
 
+def _radar_send(asset_class: str, tickers: List[str]) -> None:
+    """Kirim pilihan radar ke Analisa & bandingkan di halaman pasar."""
+    key = {"IDX": "an_IDX_list", "CRYPTO": "an_CRYPTO_list"}[asset_class]
+    st.session_state[key] = tickers[:6]
+    page = PAGES.get({"IDX": "m_idx", "CRYPTO": "m_crypto"}[asset_class])
+    if page is not None:
+        st.switch_page(page)
+
+
+def page_radar_idx() -> None:
+    page_radar("IDX")
+
+
+def page_radar_crypto() -> None:
+    page_radar("CRYPTO")
+
+
+def page_radar(which: str = "IDX") -> None:
+    """Radar watchlist: saham kecil IDX atau crypto di luar universe utama. Info untuk riset, bukan rekomendasi beli."""
+    if which == "IDX":
+        page_header("Radar saham kecil", "Saham IDX di luar 104 saham besar · aksi korporasi, momentum, jauh dari puncak",
+                    eyebrow="Saham IDX · watchlist")
+        purpose("menemukan <b>kandidat watchlist</b> saham kecil (calon multibagger) dari data BEI untuk Anda riset "
+                "lagi — berita, laporan, aksi korporasi. Bukan daftar beli; likuiditas tipis, porsi kecil.", "no")
+    else:
+        page_header("Radar crypto", "Koin di luar daftar utama · TVL & fees, posisi futures, berita, risiko FDV",
+                    eyebrow="Crypto · watchlist")
+        purpose("menemukan <b>koin kandidat watchlist</b> yang mulai dipakai (fees naik) atau bergerak, untuk Anda "
+                "riset lagi di Bedah koin. Bukan daftar beli; koin kecil sangat volatil.", "no")
+    st.caption("Sudah diuji (Edge Lab, Des 2026): saham kecil ≥50% dari puncak TIDAK terbukti naik lebih tinggi — "
+               "malah sedikit tertinggal (264 saham, 3 tahun); crypto 'fees naik' juga tidak terbukti (55 koin). Tag lain "
+               "masih belum teruji. Uji di saham besar: buyback "
+               "cenderung tertinggal, saham Q1 (tren turun) paling tertinggal. Aset kecil: porsi kecil, likuiditas tipis.")
+    if which == "IDX":
+        with st.expander("Atur saringan", icon=":material/tune:"):
+            c1, c2, c3 = st.columns(3)
+            pv = c1.number_input("Nilai transaksi min. (Rp miliar/hari)", 0.1, 50.0, radar.IDX_DEFAULT["min_value_bn"], 0.5)
+            lo = c2.number_input("Market cap min. (Rp triliun)", 0.01, 10.0, radar.IDX_DEFAULT["mcap_min_t"], 0.05)
+            hi = c3.number_input("Market cap maks. (Rp triliun)", 0.5, 50.0, radar.IDX_DEFAULT["mcap_max_t"], 0.5)
+        if st.button("Jalankan radar saham kecil (±2–4 menit)", key="radar_idx_go", icon=":material/radar:"):
+            bar = st.progress(0.0, text="Mengambil ringkasan perdagangan BEI…")
+            v2 = load_v2_live().get("IDX")
+            score_fn = (lambda t, df: sm.score_custom(v2, t, df)) if v2 is not None else None
+            try:
+                radar.run_idx({"min_value_bn": pv, "mcap_min_t": lo, "mcap_max_t": hi}, score_fn=score_fn,
+                              progress=lambda i, n, t: bar.progress(i / max(n, 1), text=f"Memeriksa {t} ({i}/{n})…"))
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Radar gagal: {friendly_error(exc)}")
+            bar.empty()
+        res = radar.load("radar_idx")
+        if res.get("error"):
+            st.error(res["error"])
+        elif res.get("rows"):
+            st.caption("Saringan (" + str(res.get("date")) + "): " + " → ".join(f"{k} {v}" for k, v in res["funnel"].items()))
+            ca_name = {"MNA": "akuisisi/merger", "RIGHTS": "rights issue", "PRIVATE": "private placement",
+                       "INSIDER": "laporan kepemilikan", "TENDER": "tender offer", "BUYBACK": "buyback", "UMA": "UMA"}
+            items = []
+            for r in [x for x in res["rows"] if radar.research_points(x) > 0][:5]:
+                why = [t for t in r["tags"]][:3]
+                if r.get("vol"):
+                    why.append(f"{VOL_ICON[r['vol']['kind']]} {r['vol']['text']}")
+                if r.get("backdoor"):
+                    why.append("Jejak: " + ", ".join(r["backdoor"]))
+                if r.get("news_top"):
+                    why.append("Berita: " + _short(r["news_top"][0]["title"], 70))
+                items.append({"name": r["code"], "badge": (str(r["name"])[:26], "qp-badge-neutral"),
+                              "big": f"{radar.research_points(r)}", "big_sub": "poin riset", "why": why,
+                              "act": ("send", "IDX", f"{r['code']}.JK")})
+            render_top_cards("5 teratas untuk diriset dulu",
+                             "Poin riset = tag positif yang belum gagal uji (⚡ aksi korporasi, 🚪 backdoor, 📰 ramai diberitakan, "
+                             "📈 momentum) − tag ⚠️. Sudah diuji & tidak terbukti → 0 poin: 📉 ≥50% dari puncak, 🌏 asing akumulasi, "
+                             "📊/• volume naik. Cara mempercepat riset Anda, <b>bukan daftar beli</b>.",
+                             "no", items, "radar_idx")
+            for r in [x for x in res["rows"] if radar.research_points(x) > 0][:5]:
+                facts = [f"Market cap Rp{r['mcap_t']:.2f} T · transaksi Rp{r['value20_bn']:.1f} M/hari".replace(".", ",")]
+                if r.get("dd") is not None:
+                    facts.append(f"Jarak dari puncak 3 tahun {r['dd']:+.0f}%")
+                if r.get("q"):
+                    facts.append(f"Skor Kekuatan Q{r['q']} · {r['pct']:.0f}")
+                if r.get("vol"):
+                    facts.append(r["vol"]["text"])
+                if r.get("news_n") is not None:
+                    facts.append(f"{r['news_n']} berita dalam 30 hari")
+                if r.get("foreign"):
+                    facts.append(idx_flow.foreign_text(r["foreign"]))
+                render_evidence(f"{r['code']} · {str(r['name'])[:30]}", r["tags"], facts, r.get("ann") or [],
+                                _news_objs(r.get("news_top")) if "news_top" in r else None, idx_links(r["code"]),
+                                table=foreign_table(r.get("foreign")))
+            if res["rows"] and "backdoor" not in res["rows"][0]:
+                st.caption("Hasil ini dari versi radar lama — jalankan ulang agar kolom backdoor & berita terisi.")
+            df = pd.DataFrame([{
+                "Kode": r["code"], "Nama": str(r["name"])[:28], "Tag": " ".join(r["tags"]) or "—",
+                "Market cap (Rp T)": round(r["mcap_t"], 2), "Transaksi 20h (Rp M/hari)": round(r["value20_bn"], 1),
+                "Dari puncak 3 thn": f"{r['dd']:+.0f}%" if r.get("dd") is not None else "—",
+                "Skor Kekuatan": f"Q{r['q']} · {r['pct']:.0f}" if r.get("q") else "—",
+                "Aksi korporasi 90h": ", ".join(ca_name.get(x, x) for x in r["ca"]) or "—",
+                "Jejak backdoor 180h": (f"{len(r['backdoor'])}/5 · " + ", ".join(r["backdoor"])) if r.get("backdoor") else "—",
+                "Volume 5h": (r["vol"]["text"].split(" · ")[0] if r.get("vol") else "—"),
+                "Asing 7h": (f"{r['foreign']['pos']}/7 beli · {r['foreign']['share'] * 100:+.0f}%" if r.get("foreign") else "—"),
+                "Berita 30h": r.get("news_n") if r.get("news_n") is not None else "—",
+                "Berita terbaru": _short(r["news_top"][0]["title"], 80) if r.get("news_top") else "—"}
+                for r in res["rows"]])
+            ev = st.dataframe(df, hide_index=True, width="stretch", on_select="rerun", selection_mode="multi-row",
+                              key="radar_idx_tbl")
+            sel = [f"{df.iloc[i]['Kode']}.JK" for i in getattr(getattr(ev, "selection", None), "rows", [])]
+            if st.button(f"Analisa yang dipilih ({len(sel)})", disabled=not sel, key="radar_idx_send",
+                         icon=":material/fact_check:"):
+                _radar_send("IDX", sel)
+            st.caption("Pilih baris (maks. 6) lalu tekan Analisa → laporan lengkap: keputusan, laporan BEI, dilusi, dividen, "
+                       "berita. Skor Kekuatan saham kecil dihitung relatif terhadap 104 saham besar.")
+        else:
+            st.markdown('<div class="qp-empty">Tekan <b>Jalankan radar</b>.</div>', unsafe_allow_html=True)
+    if which == "CRYPTO":
+        with st.expander("Atur saringan", icon=":material/tune:"):
+            c1, c2 = st.columns(2)
+            mm = c1.number_input("Market cap min. (US$ juta)", 5.0, 5000.0, radar.CRYPTO_DEFAULT["min_mcap_m"], 10.0)
+            tv = c2.number_input("Volume harian min. (% market cap)", 0.1, 50.0, radar.CRYPTO_DEFAULT["min_turnover_pct"], 0.5)
+        if st.button("Jalankan radar crypto (±1–2 menit)", key="radar_cr_go", icon=":material/radar:"):
+            bar = st.progress(0.0, text="Mengambil CoinGecko, DefiLlama & funding…")
+            try:
+                radar.run_crypto({"min_mcap_m": mm, "min_turnover_pct": tv},
+                                 progress=lambda i, n, t: bar.progress(i / max(n, 1), text=f"Berita & open interest {t} ({i}/{n})…"))
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Radar gagal: {friendly_error(exc)}")
+            bar.empty()
+        res = radar.load("radar_crypto")
+        if res.get("error"):
+            st.error(res["error"])
+        elif res.get("rows"):
+            st.caption("Saringan: " + " → ".join(f"{k} {v}" for k, v in res["funnel"].items()))
+            items = []
+            for r in [x for x in res["rows"] if radar.research_points(x) > 0][:5]:
+                why = list(r["tags"])[:3]
+                if r.get("vol"):
+                    why.append(f"{VOL_ICON[r['vol']['kind']]} {r['vol']['text']}")
+                if r.get("fees_30d") and r.get("fees_trend") is not None:
+                    why.append(f"fees 30h {_usd(r['fees_30d'])} ({r['fees_trend']:+.0f}%)")
+                if r.get("news_top"):
+                    why.append("Berita: " + _short(r["news_top"][0]["title"], 70))
+                items.append({"name": r["symbol"], "badge": (str(r["name"])[:26], "qp-badge-neutral"),
+                              "big": f"{radar.research_points(r)}", "big_sub": "poin riset", "why": why,
+                              "act": ("send", "CRYPTO", f"{r['symbol']}/USDT")})
+            render_top_cards("5 teratas untuk diriset dulu",
+                             "Poin riset = tag positif (🏦 TVL naik, 📰 ramai diberitakan, "
+                             "🔥 momentum, 📉 jauh dari ATH) − tag ⚠️ (FDV tinggi = unlock masih banyak, long berjejal). 💰 fees naik sudah diuji: "
+                             "tidak terbukti → 0 poin, begitu juga 📊 volume naik & 🧨 short berjejal (dua periode, arah tidak konsisten). Lanjutkan di Bedah koin. <b>Bukan daftar beli</b>.", "no", items, "radar_cr")
+            df = pd.DataFrame([{
+                "Koin": r["symbol"], "Nama": str(r["name"])[:24], "Tag": " ".join(r["tags"]) or "—",
+                "Peringkat": r.get("rank"), "Market cap (US$ jt)": round(r["mcap_m"], 0),
+                "30 hari": f"{r['chg_30d']:+.0f}%" if r.get("chg_30d") is not None else "—",
+                "Dari ATH": f"{r['ath_dd']:+.0f}%" if r.get("ath_dd") is not None else "—",
+                "Fees 30h (tren)": (f"{_usd(r['fees_30d'])} ({r['fees_trend']:+.0f}%)" if r.get("fees_30d") and
+                                    r.get("fees_trend") is not None else "—"),
+                "FDV ÷ MC": f"{r['fdv_mc']:.1f}×".replace(".", ",") if r.get("fdv_mc") else "—",
+                "TVL (7h)": (f"{_usd(r['tvl'])} ({r['tvl_chg7']:+.0f}%)" if r.get("tvl") and r.get("tvl_chg7") is not None
+                             else (_usd(r["tvl"]) if r.get("tvl") else "—")),
+                "Funding / OI 7h": (f"{r['funding'] * 100:+.3f}%".replace(".", ",") if r.get("funding") is not None else "—")
+                                   + (f" · OI {r['oi_chg7']:+.0f}%" if r.get("oi_chg7") is not None else ""),
+                "Volume 5h": (r["vol"]["text"].split(" · ")[0] if r.get("vol") else "—"),
+                "Berita 30h": r.get("news_n") if r.get("news_n") is not None else "—",
+                "Berita terbaru": _short(r["news_top"][0]["title"], 70) if r.get("news_top") else "—",
+                "Di daftar aplikasi": "✓" if r.get("in_app") else ""} for r in res["rows"]])
+            ev = st.dataframe(df, hide_index=True, width="stretch", on_select="rerun", selection_mode="multi-row",
+                              key="radar_cr_tbl")
+            sel = [f"{df.iloc[i]['Koin']}/USDT" for i in getattr(getattr(ev, "selection", None), "rows", [])]
+            if st.button(f"Analisa yang dipilih ({len(sel)})", disabled=not sel, key="radar_cr_send",
+                         icon=":material/fact_check:"):
+                _radar_send("CRYPTO", sel)
+            st.caption("Koin di luar daftar aplikasi tetap bisa dianalisa bila diperdagangkan di bursa yang bisa diakses "
+                       "(Gate.io). Fees & TVL dari DefiLlama; funding & open interest dari futures Gate.io "
+                       "(kosong = tidak ada futures); berita & OI hanya untuk 40 kandidat teratas. Funding ≤ −0,03% per 8 jam "
+                       "+ OI naik ≥ 20% = short berjejal (uji 2 periode: tidak konsisten, 0 poin); ≥ +0,05% + OI naik = long berjejal.")
+            for r in [x for x in res["rows"] if radar.research_points(x) > 0][:5]:
+                facts = [f"Market cap {_usd(r['mcap_m'] * 1e6)} · peringkat #{r.get('rank')}"]
+                if r.get("fees_30d"):
+                    facts.append(f"Fees 30 hari {_usd(r['fees_30d'])}" + (f" ({r['fees_trend']:+.0f}% vs 30 hari sebelumnya)"
+                                                                         if r.get("fees_trend") is not None else ""))
+                if r.get("tvl"):
+                    facts.append(f"TVL {_usd(r['tvl'])}" + (f" ({r['tvl_chg7']:+.0f}% 7 hari)" if r.get("tvl_chg7") is not None else ""))
+                if r.get("funding") is not None:
+                    facts.append(f"Funding {r['funding'] * 100:+.3f}% per 8 jam".replace(".", ",")
+                                 + (f" · open interest {r['oi_chg7']:+.0f}% 7 hari" if r.get("oi_chg7") is not None else ""))
+                if r.get("vol"):
+                    facts.append(r["vol"]["text"])
+                if r.get("fdv_mc"):
+                    facts.append(f"FDV ÷ MC {r['fdv_mc']:.1f}×".replace(".", ","))
+                render_evidence(f"{r['symbol']} · {str(r['name'])[:30]}", r["tags"], facts, [],
+                                _news_objs(r.get("news_top")) if "news_top" in r else None,
+                                crypto_links(r["symbol"], r.get("id"), r.get("llama_slug")))
+            if res["rows"] and "funding" not in res["rows"][0]:
+                st.caption("Hasil ini dari versi radar lama — jalankan ulang agar kolom katalis crypto terisi.")
+        else:
+            st.markdown('<div class="qp-empty">Tekan <b>Jalankan radar</b>.</div>', unsafe_allow_html=True)
+
+
 def page_ipo() -> None:
-    page_header("IPO", "Data e-IPO (BEI) · checklist otomatis · statistik riwayat IPO — informasi, belum teruji sebagai sinyal", eyebrow="Saham IDX")
+    page_header("IPO", "Data e-IPO (BEI) · checklist otomatis · statistik riwayat IPO — informasi, belum teruji sebagai sinyal",
+                eyebrow="Saham IDX · IPO")
+    purpose("menilai <b>saham yang baru/akan IPO</b>: checklist prospektus & riwayat kinerja IPO serupa. "
+            "Informasi, belum teruji sebagai sinyal.", "no")
     _safe(render_ipo_tab, "IPO")
 
 
 def page_news() -> None:
     page_header("Berita", "Tema & saham yang paling ramai diberitakan, plus berita pasar terbaru",
-                eyebrow="Berita & makro")
+                eyebrow="Alat")
+    purpose("mengetahui tema & saham yang sedang ramai diberitakan. Ramai belum tentu naik — untuk konteks.", "info")
     _safe(render_news_trends, "Tren berita")
     _safe(render_market_news, "Berita pasar")
 
 
 def page_calendar() -> None:
     page_header("Kalender & bank sentral", "Data ekonomi penting → arah mata uang & pair · suku bunga bank sentral",
-                eyebrow="Berita & makro")
+                eyebrow="Alat")
+    purpose("melihat <b>jadwal rilis</b> data ekonomi & suku bunga bank sentral, agar tahu kapan Main berita aktif "
+            "dan kapan menghindari posisi baru.", "info")
     _safe(render_news_radar, "Kalender ekonomi")
 
 
@@ -4663,33 +5886,41 @@ def main() -> None:
         "overview": st.Page(page_overview, title="Ringkasan", icon=":material/space_dashboard:",
                             url_path="ringkasan", default=True),
         "detail": st.Page(page_detail, title="Detail aset", icon=":material/candlestick_chart:", url_path="detail"),
-        "fundamental": st.Page(page_fundamental, title="Fundamental", icon=":material/fact_check:",
+        "fundamental": st.Page(page_fundamental, title="Investasi / fundamental", icon=":material/account_balance:",
                                url_path="fundamental"),
         "ipo": st.Page(page_ipo, title="IPO", icon=":material/rocket_launch:", url_path="ipo"),
+        "radar_idx": st.Page(page_radar_idx, title="Radar saham kecil", icon=":material/radar:", url_path="radar-saham"),
+        "radar_crypto": st.Page(page_radar_crypto, title="Radar crypto", icon=":material/radar:", url_path="radar-crypto"),
+        "coin": st.Page(page_coin, title="Bedah koin", icon=":material/biotech:", url_path="bedah-koin"),
+        "fx_news": st.Page(page_fx_news, title="Main berita", icon=":material/bolt:", url_path="forex"),
+        "fx_swing": st.Page(page_fx_swing, title="Swing konteks", icon=":material/waves:", url_path="forex-swing"),
+        "gold": st.Page(page_gold, title="Panel emas CME", icon=":material/workspace_premium:", url_path="emas"),
         "news": st.Page(page_news, title="Berita", icon=":material/newspaper:", url_path="berita"),
         "calendar": st.Page(page_calendar, title="Kalender & bank sentral", icon=":material/event:",
                             url_path="kalender"),
         "research": st.Page(page_research, title="Lab model", icon=":material/science:", url_path="lab"),
     })
     PAGES.update({
-        "m_idx": st.Page(page_idx_market, title="Saham IDX", icon=":material/account_balance:", url_path="saham"),
-        "m_crypto": st.Page(page_crypto_market, title="Crypto", icon=":material/currency_bitcoin:", url_path="crypto"),
-        "m_fx": st.Page(page_forex_market, title="Forex & emas", icon=":material/currency_exchange:",
-                        url_path="forex"),
+        "m_idx": st.Page(page_idx_market, title="Swing teruji", icon=":material/bolt:", url_path="saham"),
+        "m_crypto": st.Page(page_crypto_market, title="Swing & hold 60 hari", icon=":material/bolt:", url_path="crypto"),
         "calc": st.Page(page_calculator, title="Kalkulator lot", icon=":material/calculate:", url_path="kalkulator"),
         "learn": st.Page(page_learn, title="Belajar", icon=":material/school:", url_path="belajar"),
         "watchlist": st.Page(page_watchlist, title="Watchlist", icon=":material/bookmarks:", url_path="watchlist"),
     })
-    PAGES["screener"] = PAGES["compare"] = PAGES["m_idx"]           # tautan lama "Screener" → pasar Saham IDX
+    # alias tautan lama
+    PAGES["screener"] = PAGES["compare"] = PAGES["m_idx"]
+    PAGES["m_fx"] = PAGES["fx_news"]
+    PAGES["radar"] = PAGES["radar_idx"]
     nav = {
-        "Pasar": [PAGES["overview"], PAGES["m_idx"], PAGES["m_crypto"], PAGES["m_fx"], PAGES["watchlist"],
-                  PAGES["detail"]],
-        "Riset saham": [PAGES["fundamental"], PAGES["ipo"]],
-        "Alat & info": [PAGES["learn"], PAGES["calc"], PAGES["calendar"], PAGES["news"]],
+        "": [PAGES["overview"], PAGES["watchlist"], PAGES["detail"]],
+        "Saham IDX": [PAGES["m_idx"], PAGES["fundamental"], PAGES["radar_idx"], PAGES["ipo"]],
+        "Crypto": [PAGES["m_crypto"], PAGES["coin"], PAGES["radar_crypto"]],
+        "Forex & emas": [PAGES["fx_news"], PAGES["fx_swing"], PAGES["gold"]],
+        "Alat": [PAGES["calc"], PAGES["calendar"], PAGES["news"], PAGES["learn"]],
     }
     if st.session_state.get("research_mode"):
         nav["Lab"] = [PAGES["research"]]
-    page = st.navigation(nav, position="sidebar")
+    page = st.navigation(nav, position="sidebar", expanded=True)
     st.logo(str(ASSETS / "logo.svg"), size="large", icon_image=str(ASSETS / "mark.svg"))
     SETTINGS["enforce"], SETTINGS["redistribute"] = render_sidebar()
     page.run()

@@ -14,7 +14,7 @@ import pandas as pd
 import streamlit as st
 
 import learn_content as lc
-from ui_theme import page_header, section
+from ui_theme import page_header, purpose, section
 
 _CSS = """
 <style>
@@ -294,7 +294,8 @@ def render(fund_loader: Optional[Callable[[List[str]], pd.DataFrame]] = None,
            universe: Optional[List[str]] = None) -> None:
     st.markdown(_CSS, unsafe_allow_html=True)
     page_header("Belajar", "Arti istilah, cara menghitung, dan keterkaitannya untuk menganalisa saham, crypto & forex",
-                eyebrow="Alat & info")
+                eyebrow="Alat")
+    purpose("memahami istilah, rumus dan cara membaca setiap angka di aplikasi ini.", "info")
     c1, c2 = st.columns([4, 1.3], vertical_alignment="center")
     q = c1.text_input("Cari istilah", placeholder="mis. NIM, ekuitas, right issue, funding, pip…", key="lc_q",
                       label_visibility="collapsed")

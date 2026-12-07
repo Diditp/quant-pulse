@@ -36,9 +36,27 @@ CACHE_DIR = Path(os.getenv("QP_CACHE_DIR", str(Path(__file__).resolve().parent /
 INSIDER_FILE = CACHE_DIR / "insider_notes.json"
 WATCHLIST_FILE = CACHE_DIR / "watchlist.json"
 
-WEIGHTS: Dict[str, int] = {"insider": 25, "catalyst": 25, "institution": 20, "fundamental": 20, "redflag": 10}
+WEIGHTS_2026: Dict[str, int] = {"insider": 25, "catalyst": 25, "institution": 20, "fundamental": 20, "redflag": 10}
+# Pemeliharaan Jan 2027: uji insider (Edge Lab, 115 pembelian direksi/komisaris Des 2025–Nov 2026) TIDAK TERBUKTI
+# (rata-rata −0,03% vs saham lain dalam 20 hari) → bobot insider diturunkan; sisa ke fundamental & risiko.
+WEIGHTS_2027: Dict[str, int] = {"insider": 10, "catalyst": 25, "institution": 20, "fundamental": 30, "redflag": 15}
+WEIGHTS_FROM = date(2027, 1, 1)
+
+
+def current_weights(today: Optional[date] = None) -> Dict[str, int]:
+    return WEIGHTS_2027 if (today or date.today()) >= WEIGHTS_FROM else WEIGHTS_2026
+
+
+WEIGHTS: Dict[str, int] = current_weights()
+INSIDER_TEST_NOTE = ("Uji 2026: 115 pembelian direksi/komisaris (Des 2025–Nov 2026) rata-rata −0,03% vs saham lain "
+                     "dalam 20 hari — TIDAK TERBUKTI sebagai sinyal. Bobot langkah ini "
+                     + ("diturunkan ke 10 poin (Jan 2027)." if WEIGHTS is WEIGHTS_2027 else
+                        "25 poin, turun ke 10 poin mulai Jan 2027."))
+_HEAVIEST = " & ".join(k for k in ("insider", "catalyst", "fundamental")
+                       if WEIGHTS[k] == max(WEIGHTS.values())).replace("insider", "Insider").replace(
+    "catalyst", "katalis").replace("fundamental", "Fundamental")
 STEP_TITLE = {
-    "insider": ("Insider", "siapa beli/jual, kapan, berapa", "Sinyal paling kuat karena pakai uang pribadi"),
+    "insider": ("Insider", "siapa beli/jual, kapan, berapa", "Info: diuji 2026, belum terbukti mendahului kenaikan harga"),
     "institution": ("Institusi & asing", "siapa masuk, tren naik/turun", "Smart money yang sudah riset sebelum masuk"),
     "catalyst": ("Katalis", "apa pemicunya, kapan, seberapa konkret",
                  "Membedakan “menarik” vs “menarik dan ada timing-nya”"),
@@ -138,7 +156,7 @@ class StockReport:
     coverage: int = 100                                          # bobot faktor yang punya data (dari 100)
     missing: List[str] = field(default_factory=list)             # judul faktor tanpa data
     score_title: str = "Grade alasan — gabungkan semua jadi satu nilai"
-    score_sub: str = "Insider & katalis paling berat · 75+ akumulasi · 45–74 watchlist · bobot belum teruji"
+    score_sub: str = f"{_HEAVIEST} paling berat · 75+ akumulasi · 45–74 watchlist · bobot belum teruji"
 
     def score_of(self, key: str) -> int:
         s = self.steps.get(key)
@@ -328,7 +346,7 @@ def _step_insider(code: str, price: Optional[float], insider_events: List[Any],
                                 links)), risks
         A.append(Answer("Siapa yang beli/jual?", "Tidak ada laporan transaksi insider dalam 90 hari.", "neutral"))
         return Step("insider", 50, "Netral", A, "Tidak ada transaksi insider = netral (nilai tengah 50): tidak ada "
-                    "yang menjual, tapi juga belum ada bukti beli.", links), risks
+                    "yang menjual, tapi juga belum ada bukti beli. " + INSIDER_TEST_NOTE, links), risks
 
     who_b = sorted({n["who"] for n in buys})
     who_s = sorted({n["who"] for n in sells})
@@ -386,7 +404,7 @@ def _step_insider(code: str, price: Optional[float], insider_events: List[Any],
                           f"{', '.join(who_s[:3])} menjual {rupiah(val_s)} dalam 90 hari", "besar" if big else "minor"))
     return Step("insider", score, status, A, "Dari laporan kepemilikan BEI (formulir KSEI, dibaca otomatis) dan catatan "
                 "manual Anda. Hanya pembelian/penjualan pasar oleh direksi, komisaris, pengendali & pemegang ≥5% yang "
-                "dinilai.", links), risks
+                "dinilai. " + INSIDER_TEST_NOTE, links), risks
 
 
 def _step_institution(flow: Dict[str, Any], ytd_price: Optional[float]) -> Tuple[Step, List[Risk]]:

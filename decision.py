@@ -204,3 +204,57 @@ def grade_of(total: Any) -> str:
 
 __all__ = ["Decision", "decide", "konf_median", "quintile_calib", "calib_line", "reconcile", "grade_of",
            "TESTED_CLASSES"]
+
+
+# =============================================================================
+# KONFIRMASI VOLUME (alasan pendukung kartu "terkuat" — BELUM teruji sebagai filter)
+# =============================================================================
+# HASIL UJI (Edge Lab VOLCONF, Des 2026): di antara kandidat Q5, "naik + volume ramai" TIDAK terbukti lebih baik
+# (IDX selisih +1,9%/20 hari, CI −0,14..4,12, 3/5 periode; crypto −9,1%) dan "naik + volume sepi" TIDAK lebih buruk
+# (IDX −0,05; crypto +0,63). Karena itu teks di bawah hanya menyebut faktanya (gerak & rasio volume) tanpa menyimpulkan
+# "pembeli sungguhan" atau "jebakan", dan semua status bertanda netral.
+# Harga naik harus didukung volume: naik dengan volume ramai = ada pembeli sungguhan; naik dengan volume sepi =
+# mudah berbalik (jebakan). Aturan tetap (ditulis sebelum dipakai, tidak diubah setelah melihat hasil):
+#   gerak 5 hari  = close hari ini ÷ close 5 hari lalu − 1; ambang IDX ±3%, crypto ±5%
+#   rasio volume  = rata-rata volume 5 hari ÷ rata-rata 20 hari sebelumnya; ramai ≥ 1,5× · sepi < 0,8×
+#   volume naik/turun = jumlah volume hari hijau ÷ hari merah, 10 hari terakhir
+VOL_MOVE = {"IDX": 0.03, "CRYPTO": 0.05}
+VOL_BUSY, VOL_THIN = 1.5, 0.8
+
+
+def volume_confirm(df: Any, asset_class: str = "IDX") -> Optional[Dict[str, Any]]:
+    """{state, kind, text, ratio, updown, move} atau None bila data volume tidak cukup / kosong."""
+    try:
+        c = df["Close"].astype(float).to_numpy()
+        o = df["Open"].astype(float).to_numpy()
+        v = df["Volume"].astype(float).to_numpy()
+    except Exception:  # noqa: BLE001
+        return None
+    if len(c) < 26 or not (v[-25:] > 0).sum() >= 20:
+        return None
+    prev = v[-25:-5]
+    prev = prev[prev > 0]
+    if len(prev) < 10 or c[-6] <= 0:
+        return None
+    ratio = float(v[-5:].mean() / prev.mean())
+    move = float(c[-1] / c[-6] - 1)
+    up = float(v[-10:][c[-10:] > o[-10:]].sum())
+    dn = float(v[-10:][c[-10:] < o[-10:]].sum())
+    updown = up / dn if dn > 0 else (float("inf") if up > 0 else None)
+    th = VOL_MOVE.get(asset_class, 0.03)
+    r_txt = f"{ratio:.1f}×".replace(".", ",")
+    pct = f"{move * 100:+.0f}%"
+    if move >= th and ratio >= VOL_BUSY:
+        state, kind, text = "up_busy", "neutral", f"Naik {pct} dengan volume ramai ({r_txt} rata-rata)"
+    elif move >= th and ratio < VOL_THIN:
+        state, kind, text = "up_thin", "neutral", f"Naik {pct} dengan volume sepi ({r_txt} rata-rata)"
+    elif move >= th:
+        state, kind, text = "up_normal", "neutral", f"Naik {pct}, volume biasa ({r_txt})"
+    elif move <= -th and ratio >= VOL_BUSY:
+        state, kind, text = "down_busy", "neutral", f"Turun {pct} dengan volume ramai ({r_txt} rata-rata)"
+    else:
+        state, kind, text = "flat", "neutral", f"Harga {pct} 5 hari, volume {r_txt}"
+    if updown is not None and updown != float("inf"):
+        text += f" · volume hari hijau {updown:.1f}× hari merah".replace(".", ",")
+    return {"state": state, "kind": kind, "text": text, "ratio": round(ratio, 2), "move": round(move * 100, 1),
+            "updown": None if updown in (None, float("inf")) else round(updown, 2)}

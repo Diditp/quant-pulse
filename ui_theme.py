@@ -73,6 +73,16 @@ def page_header(title: str, subtitle: str = "", eyebrow: str = "") -> None:
     )
 
 
+_PURPOSE_TAG = {"ok": ("TERUJI", "t-ok"), "no": ("BELUM TERUJI", "t-no"), "info": ("INFO", "t-info")}
+
+
+def purpose(text: str, status: str = "info") -> None:
+    """Baris 'Untuk apa' di atas tiap halaman: tujuan + status uji (ok/no/info). `text` boleh berisi <b>."""
+    label, cls = _PURPOSE_TAG.get(status, _PURPOSE_TAG["info"])
+    st.markdown(f'<div class="qp-purpose"><span class="qp-tag {cls}">{label}</span>'
+                f'<div><b>Untuk apa:</b> {text}</div></div>', unsafe_allow_html=True)
+
+
 def section(title: str, sub: str = "") -> None:
     st.markdown(f'<div class="qp-section"><h3>{escape(title)}</h3>'
                 + (f'<span class="qp-section-sub">{sub}</span>' if sub else "") + "</div>",
@@ -278,6 +288,18 @@ a {{ color:var(--qp-accent); }}
 /* ---------- Lain-lain ---------- */
 .qp-summary {{ color:var(--qp-muted); font-size:13.5px; line-height:1.55; margin:2px 0 10px; }}
 .qp-summary b {{ color:var(--qp-text); }}
+.qp-purpose {{ display:flex; gap:10px; align-items:flex-start; background:var(--qp-surface); border:1px solid var(--qp-border);
+  border-left:3px solid var(--qp-accent); border-radius:var(--qp-r-md); padding:9px 13px; margin:0 0 14px;
+  font-size:13.5px; line-height:1.5; color:var(--qp-muted); }}
+.qp-purpose b {{ color:var(--qp-text); }}
+.qp-tag {{ flex:none; font-size:11px; font-weight:700; letter-spacing:.03em; padding:2px 8px; border-radius:99px;
+  margin-top:1px; white-space:nowrap; }}
+.qp-tag.t-ok {{ color:var(--qp-good-text); background:var(--qp-good-bg); border:1px solid var(--qp-good-bd); }}
+.qp-tag.t-no {{ color:var(--qp-warn); background:var(--qp-warn-bg); border:1px solid var(--qp-warn-bd); }}
+.qp-tag.t-info {{ color:var(--qp-accent); background:var(--qp-accent-bg); border:1px solid var(--qp-accent-bd); }}
+.qp-top-head {{ display:flex; align-items:center; gap:10px; margin:6px 0 2px; }}
+.qp-top-head h3 {{ margin:0; font-size:1.05rem; }}
+.qp-pick-why {{ font-size:12.5px; color:var(--qp-muted); line-height:1.45; margin-top:6px; }}
 .qp-empty {{ background:var(--qp-surface); border:1px dashed var(--qp-border); border-radius:var(--qp-r-lg);
   padding:28px; text-align:center; color:var(--qp-muted); line-height:1.6; }}
 .qp-footer {{ color:var(--qp-muted); font-size:12px; margin-top:40px; padding-top:14px;
@@ -297,6 +319,7 @@ a {{ color:var(--qp-accent); }}
 [data-testid="stExpander"] details {{ background:var(--qp-surface); border:1px solid var(--qp-border);
   border-radius:var(--qp-r-md); }}
 [data-testid="stExpander"] summary p {{ font-weight:500; font-size:14px; }}
+[data-testid="stExpander"] summary, [data-testid="stExpander"] summary:hover {{ background:transparent; color:var(--qp-text); }}
 [data-testid="stMetricLabel"] p {{ color:var(--qp-muted) !important; }}
 div[data-testid="stForm"] {{ border:none; padding:0; }}
 [data-testid="stAlert"] {{ border-radius:var(--qp-r-md); }}

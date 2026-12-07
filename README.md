@@ -158,12 +158,15 @@ Prinsip desain:
 | `learn_content.py` · `learn_page.py` | Belajar | Menu **Alat & info → Belajar**: istilah saham (PER, PBV, EPS, ROE, DER, FCF, EV/EBITDA…), per sektor (bank: NIM, CASA, CoF, LDR, NPL, coverage, CoC, BOPO, CAR; batu bara; tambang logam; properti; konsumer; telko), crypto (MC/FDV, unlock, funding, OI, long/short, leverage, BTC.D, stablecoin, TVL), forex & emas (pip/lot, margin, suku bunga, DXY, COT, ritel, rilis data, risk-on/off), makro. Tiap istilah: arti, rumus, cara baca, keterkaitan, jebakan, di QuantPulse. Plus alur analisa, peta keterkaitan (Graphviz), kalkulator (valuasi, bank, crypto, forex) & contoh data asli |
 | `fin_report.py` | Data | Laporan keuangan resmi kuartalan dari BEI: daftar laporan (`GetFinancialReport`, periode tw1/tw2/tw3/audit) → file Excel XBRL (sheet 1000000 info & sektor resmi IDX-IC; sheet x2xxxxx neraca, x3xxxxx laba rugi, x5xxxxx arus kas; kunci = label Inggris; satuan dari "Level of rounding") → angka kunci, per kuartal (selisih YTD), ROE disetahunkan, arus kas ÷ laba, DER/FCF, bank: CASA, LDR, NIM perkiraan, cost of credit, CKPN ÷ kredit. Cache `.qp_cache/fin/<KODE>.json`. Panel "Laporan keuangan resmi BEI" di Analisa (angka resmi juga dipakai Langkah 4 Fundamental + tabel pembanding sesektor). `python fin_report.py SHOW BBCA` · `PROBE` |
 | `edge_lab.py` | Lab | Konfirmasi horizon pegang Skor Kekuatan (Swing 20 hari vs Hold menengah 60 hari, IDX & Crypto) untuk pemeliharaan Jan 2027. Uji pertama 21 Nov 2026: crypto 60 hari lolos (Q5 di atas median 63% vs Q1 41%), IDX 60 hari belum; 5 hari, 120 hari, laba-naik IDX (PEAD) dan carry/tren forex gugur lalu dihapus. Hasil tampil di Lab & baris "Cocok untuk" di kartu Keputusan. Store `.qp_cache/edge_lab.json` |
+| `research.py` | Data | Riset jangka panjang per pasar (info, **belum teruji**, tidak mengubah Keputusan). Saham: dilusi dari jumlah saham di laporan BEI, riwayat & rasio dividen (Yahoo + EPS BEI), PER/PBV di tabel pembanding sesektor. Crypto: panel "Bedah koin" — valuasi vs koin sekategori (CoinGecko), fees & revenue 30 hari (DefiLlama), catatan nilai token. Forex: "Rapor ekonomi" — suku bunga, inflasi (OECD; cadangan ECB), suku bunga riil & selisihnya per pair. Diambil lewat tombol, cache `.qp_cache/research/`. `python research.py PROBE` · `COIN UNI` · `CPI` · `DIV BBCA` |
+| `gold_cme.py` | Data | Panel emas gaya CME di laporan XAUUSD (info, **belum teruji**): COT Managed Money emas dari CFTC (otomatis, cadangan Legacy), basis futures GC − harga XAUUSD MetaTrader (diisi manual), level opsi QuikStrike yang ditempel manual → 4 strike terbesar, max pain, rasio Put/Call, dikonversi ke harga MT & digambar di chart XAUUSD (≤ 3 hari). Situs CME tidak diambil otomatis (anti-bot & ketentuan penggunaan). `.qp_cache/research/gold_levels.json` · `python gold_cme.py PROBE` |
+| `radar.py` | Riset | **Radar watchlist** (menu Saham IDX → Radar saham kecil & Crypto → Radar crypto; info, belum teruji, bukan rekomendasi beli): saham kecil IDX di luar 104 saham besar (ringkasan perdagangan BEI → likuid ≥ Rp1 M/hari, harga > Rp50, market cap Rp0,1–5 T → jarak dari puncak 3 tahun, Skor Kekuatan on-demand, aksi korporasi 90 hari) dan crypto CoinGecko 500 teratas (tanpa stablecoin/wrapped, market cap ≥ US$50 jt, volume ≥ 1% MC → fees DefiLlama & tren, jarak ATH, FDV÷MC). Pilih baris → Analisa. `python radar.py PROBE | IDX | CRYPTO` |
 | `insider_feed.py` | Data | Transaksi insider IDX otomatis: baca PDF "Laporan Kepemilikan" BEI (formulir KSEI AKSes, POJK 4/2024) → nama, jabatan/pengendali, beli/jual/lainnya, repo, jumlah, harga, tanggal, tujuan. Restrukturisasi/hibah/ESOP/repo = bukan transaksi pasar; institusi/kustodian ≥5% = info saja. Cache per PDF `.qp_cache/insider/parsed.json`. `python insider_feed.py PROBE [kode]` (unduh contoh) · `TEST` (uji parser) |
 | `decision.py` | Keputusan | **Satu sumber keputusan**: `decide()` (Skor Kekuatan → status, konfluensi → pemecah seri, peluang historis kuintil), `reconcile()` (kalimat keputusan vs grade alasan), `grade_of()`. Dipakai `app.assess()` di semua halaman |
 | `confluence.py` | Analisa | Konfluensi 4 pilar per aset (faktor, status, arti, tanda uji) |
 | `confluence_lab.py` | Uji | Uji historis konfluensi: A mandiri (IC), B nilai tambah di ✅ Kandidat, R aturan "lewati konfluensi < 40", C pilar pasar · `python confluence_lab.py IDX|CRYPTO` → `.qp_cache/confluence_lab.json` (tampil di menu Lab) |
 | `position_sizing.py` | Alat | Kalkulator lot saham IDX / crypto / forex & emas berbasis risiko |
-| `stock_report.py` | Riset | Bagian **Analisa & bandingkan** di halaman Saham IDX: kerangka 6 langkah (insider 25 · katalis 25 · institusi/asing 20 · fundamental 20 · risiko 10 → nilai 0–100 ditampilkan sebagai **grade alasan A–E**: ≥75 akumulasi, 45–74 watchlist), tabel perbandingan, peta sektor, catatan transaksi insider (`.qp_cache/insider_notes.json`) & watchlist (`.qp_cache/watchlist.json`). Timing tetap dari Skor Kekuatan (teruji); bobot kerangka = penilaian, belum teruji |
+| `stock_report.py` | Riset | Bagian **Analisa & bandingkan** di halaman Saham IDX: kerangka 6 langkah (insider 25 · katalis 25 · institusi/asing 20 · fundamental 20 · risiko 10; **mulai 1 Jan 2027: insider 10 · katalis 25 · institusi/asing 20 · fundamental 30 · risiko 15** karena uji insider 2026 tidak terbukti → nilai 0–100 ditampilkan sebagai **grade alasan A–E**: ≥75 akumulasi, 45–74 watchlist), tabel perbandingan, peta sektor, catatan transaksi insider (`.qp_cache/insider_notes.json`) & watchlist (`.qp_cache/watchlist.json`). Timing tetap dari Skor Kekuatan (teruji); bobot kerangka = penilaian, belum teruji |
 | `market_report.py` | Riset | Kerangka 6 langkah untuk **Crypto** (derivatif 25 · aliran dana & whale 20 · katalis 25 · kondisi koin 20 · risiko 10; timing = Skor Kekuatan crypto) dan **Forex swing** (COT 25 · bank sentral 25 · DXY & risiko 20 · retail kontrarian 20 · risiko 10; arah beli/jual dipilih otomatis; belum teruji). Forex juga punya tab **Main cepat** (banner rilis, teruji di jam pertama) |
 | `crypto_onchain.py` | Data/Uji | Aliran dana & whale crypto gratis: akun top / open interest / taker Binance futures (disimpan harian ke `.qp_cache/onchain/`), Coinbase premium, suplai stablecoin (DefiLlama), suplai beredar & FDV (CoinGecko), catatan jadwal unlock (`.qp_cache/unlock_notes.json`). `python crypto_onchain.py PROBE` cek sumber · `TEST` uji premium & stablecoin → `.qp_cache/onchain_lab.json` (tampil di Lab) · `SNAPSHOT BTC ETH …` simpan manual |
 | `ui_theme.py` | UI | Design system: token warna, tipografi, jarak, CSS komponen `qp-*`, `page_header()` |
@@ -221,6 +224,14 @@ Folder `.qp_cache/` aman dihapus — kecuali `score_v2.json` (model terlatih) bi
 | **Setup Lab · Pantul Support** (momentum pullback ke atas dari support terdekat) | Run 1 (22 Okt 2026): IDX A0–C TIDAK TERBUKTI (menang ±26%; saham acak −0,87%, Q5 −0,83%/putaran); Crypto (12 koin) A/D2 positif tapi CI memuat 0. EMA200: IDX +0,76% (4/5, tidak terbukti), Crypto ≈ 0 | Ditutup (run 2 juga tidak terbukti) — alat bantu chart saja; `setup_lab.py` diarsipkan |
 | **Edge Lab · horizon pegang** (21 Nov 2026) | IDX: 20 hari LOLOS; 5 hari lolos tapi rugi setelah biaya; 60/120 hari belum terbukti. Crypto: 20 hari LOLOS; **60 hari LOLOS** (Q5 di atas median 62,8% vs Q1 40,9%, 5/5); 5 hari lemah; 120 hari hanya "lebih sedikit turun" | Baris "Cocok untuk" di kartu Keputusan; crypto 60 hari = "uji pertama" sampai dikonfirmasi |
 | Laba naik setelah laporan BEI (PEAD, 2.521 laporan) · carry/tren forex (153 bulan) | Tidak terbukti / rugi | Dihapus dari kode |
+| **Batch Nov 2026** (Edge Lab): insider membeli (115 kejadian), keluar saat skor jatuh ke Q1–Q2, crypto 4 jam | Insider −0,03% vs saham lain/20 hari (tidak terbukti); exit TIDAK BEDA (IDX +0,08, crypto CI memuat 0); crypto 4 jam rugi setelah biaya | Bobot insider di grade alasan turun ke 10 mulai Jan 2027; lainnya tidak dipakai. Uji ulang insider ±Des 2027 (data 2 tahun) |
+| **Batch menu Des 2026** (Edge Lab `MENU`) | Radar saham kecil ≥50% dari puncak: AR −0,49%/20 hari, di atas median 46% (264 saham, 37 tanggal) → TIDAK TERBUKTI; COT hedge fund → emas 20 hari: selisih +0,36% (CI −0,37..0,99, paruh pertama negatif) → TIDAK TERBUKTI; fees naik crypto ≥ 20%/30 hari: AR −0,2%/20 hari, di atas median 48,7% (55 koin, 56 tanggal; 47 kandidat tidak di Binance spot) → TIDAK TERBUKTI | Tag 📉 saham kecil & 💰 fees naik tetap tampil tapi 0 poin riset; Panel emas tetap info. Jangan diuji ulang dengan ambang lain |
+| **Batch NEXT Des 2026** (Edge Lab `NEXT`) | 🌏 asing akumulasi (5/7 hari, ≥5%): AR +0,25%/20 hari, di atas median 50,3% (346 saham, 26 tanggal, CI95 memuat 0) → TIDAK TERBUKTI; Q5 "naik + volume ramai" vs Q5 lain: IDX +1,9% (CI −0,14..4,12, 3/5 periode) → TIDAK TERBUKTI, crypto −9,1% → TIDAK TERBUKTI; "naik + volume sepi" tidak lebih buruk (IDX −0,05, crypto +0,63) | Baris volume & asing tetap tampil sebagai fakta (tanpa kata "jebakan"/"pembeli sungguhan"), 0 poin riset. Jangan diuji ulang dengan ambang lain |
+| **Squeeze crypto Des 2026** (Edge Lab `SQUEEZE`) | Funding ≤ −0,03%/8 jam + OI 7 hari ≥ +20% (71 koin, 2024–2026, 71 sinyal): 5 hari AR −1,82%, di atas median 26,8% (CI −4,7..1,4) → TIDAK TERBUKTI; 20 hari (info) AR −5,0%, CI −8,8..−0,9 (cenderung tertinggal) | Tag menjadi "🧨 short berjejal (uji: tidak terbukti)", 0 poin. Konfirmasi arah tertinggal di 2021-12…2023-12 (`SQUEEZE-OOS`, pra-registrasi): 76 sinyal, 20 hari AR **+3,83%** (CI −1,81..10,57) → TIDAK TERBUKTI. Arah tidak konsisten antar periode → tetap 0 poin, bukan ⚠️ |
+| **Rangkaian data forex Des 2026** (`news_lab.py SEQUENCE`) | Rilis searah arah gabungan rilis mata uang yang sama 14 hari sebelumnya vs berlawanan (1.695 reaksi jam pertama, 2024-01 – 2026-11, hampir semua USD): searah 65,9% vs berlawanan 67,3% vs tanpa konteks 65,8% arah benar; selisih −1,4 poin (CI −12,2..9,4) → TIDAK TERBUKTI | Data sebelumnya sudah masuk perkiraan ekonom; keyakinan tetap dari besar kejutan & jumlah data searah di jam yang sama. Hasil tampil di Main berita (info) |
+| **Kejutan sebelum rilis Des 2026** (`news_lab.py SURPRISE`) | 4.066 rilis 2008–2026. S1 kejutan bulan lalu → sekarang searah 51,8% (CI 49,8–53,8) → TIDAK TERBUKTI. S2 data pendahulu (ADP→NFP, PPI→CPI, Core PPI→Core CPI) 55,1% (CI 50,0–60,5) → TIDAK TERBUKTI (PPI→CPI sendiri 67%, n 79 — sub-analisis, tidak dipakai). S3 siklus Fed (FRED DFEDTARU/DFEDTAR; NFP, ADP, pengangguran, klaim): dalam 180 hari sesudah Fed naik, data LEBIH LEMAH dari perkiraan hanya 40,1% (n 414) vs 48,0% lainnya → selisih −7,9 (CI −13,1..−2,3) = arah berlawanan dari hipotesis → TIDAK TERBUKTI. Hanya ±2 siklus kenaikan (2015–18, 2022–23) → arah sebaliknya juga belum layak dipakai | Sebelum rilis tetap 50/50; per-event yang "signifikan" (klaim +, PPI/upah berbalik) adalah 12 perbandingan sekaligus → tidak dipakai |
+| **Tren pair Des 2026** (`news_lab.py NEXT` → TREND) | Rilis searah tren mata uang 28 hari vs berlawanan tren (1.693 reaksi jam pertama): searah 65,5% vs berlawanan 67,3% arah benar; selisih −1,8 poin (CI −10,3..6,7) → TIDAK TERBUKTI | Tren sebelum rilis tidak mengubah keyakinan; tidak dipakai |
+| **"Sell the news" FOMC Des 2026** (`news_lab.py FED`) | 133 keputusan Fed (federalreserve.gov, 2011–2026); 44 dengan yield 2 tahun bergerak ≥ 0,15 poin dalam 20 hari sebelumnya: USD berbalik 47,7% (CI 34,1–61,4) sampai +2 hari, korelasi −0,01 → TIDAK TERBUKTI | Arah USD sesudah FOMC tidak bisa ditebak dari kenaikan/penurunan yang sudah "dihargai"; tidak dipakai |
 | Fundamental, berita, tren berita | Tidak bisa diuji (snapshot / tanpa arsip) | Konteks saja |
 
 Metodologi: walk-forward, latih ulang 63 hari, purge = horizon; CI 90% = yang lebih lebar dari block bootstrap
@@ -251,14 +262,49 @@ Navigasi di **sidebar kiri** (di HP: tombol » di kiri atas). Tiap menu adalah h
 dibuka yang dimuat. Di bawah menu: **Timeframe** (berlaku di semua halaman), **Refresh data**, Panduan singkat, Lanjutan
 (Mode Riset, Skor Setup minimum, dll.).
 
-| Menu | Isi |
-|---|---|
-| **Pasar → Ringkasan** | Kartu kondisi global · Mode rilis (event ⭐) · kandidat teratas · kondisi tiap pasar (Saham IDX, Crypto, Forex) |
-| **Pasar → Saham IDX / Crypto / Forex & emas** | Kondisi pasar kelas aset itu · **analisa banyak aset**: ketik beberapa kode (mis. `bbri bbca antm`, `btc eth sol`, `eurusd xauusd`) atau kosongkan → 20 Skor Kekuatan tertinggi + daftar bawaan · tabel **Skor Kekuatan** (teruji) + **Konfluensi** (belum teruji) · klik baris → Detail |
-| **Pasar → Detail aset** | Header skor & status · tab **Konfluensi 4 pilar** (kondisi pasar, makro & aliran dana, teknikal, katalis & berita — tiap faktor ✔/✘/•, nilai, "Artinya", tanda teruji) · **Chart** · **Katalis & berita** · **Rencana & lot** (Trade Plan + kalkulator terisi otomatis) · **Rincian skor** (Skor Kekuatan, Skor Setup lama) |
-| **Riset saham → Fundamental / IPO** | Penyaring value · IPO berjalan & riwayat |
-| **Alat & info → Kalkulator lot** | Saham IDX (lot 100 lembar, biaya beli/jual), Crypto (spot/futures + leverage, peringatan likuidasi), Forex & emas (nilai pip, margin, pair silang) |
-| **Alat & info → Kalender & bank sentral / Berita** | Kalender ekonomi + Mode rilis + uji per pair · bank sentral · tren & berita pasar |
+Menu dikelompokkan **per pasar, lalu per tujuan**. Setiap halaman dibuka dengan baris **"Untuk apa:"** plus label
+status: **TERUJI** (lolos uji walk-forward / event), **BELUM TERUJI** (info & penyaring), **INFO** (alat).
+Halaman pemilih juga punya kartu **"N terkuat"** di atas tabel, berlabel status yang sama: Swing teruji IDX/crypto
+(maks. 3, saringan teruji), Main berita (3 pair paling andal saat rilis), Swing konteks forex (3 skor 6 langkah),
+Investasi / fundamental (5 lolos filter + Skor Kekuatan), Radar saham kecil & crypto (5 poin riset = tag positif − ⚠️).
+Radar saham kecil menambah **🚪 jejak backdoor** (≥2 dari 5 di pengumuman BEI 180 hari: pengendali baru, tender offer,
+tambah modal, ubah kegiatan usaha/nama/pengurus, inbreng) dan **📰 ramai diberitakan** (≥5 berita Google News 30 hari).
+Radar crypto memakai katalis khas crypto: **🏦 TVL naik** (DefiLlama, ≥ +15% 7 hari, TVL ≥ US$10 jt), **🧨 short
+berjejal** (uji Des 2026, dua periode: squeeze tidak terbukti, arah tidak konsisten; 0 poin; funding ≤ −0,03%/8 jam + open interest naik ≥ 20% 7 hari, futures Gate.io — Binance/Bybit diblokir ISP),
+**📰 ramai diberitakan** dan **⚠️ long berjejal** (funding ≥ +0,05% + OI naik). Jadwal unlock tidak dipakai (DefiLlama
+emissions berbayar); risikonya diwakili ⚠️ FDV ≥ 2× MC.
+Cek sumber: `python radar.py PROBE`.
+**Konfirmasi volume** (`decision.volume_confirm`; uji VOLCONF Des 2026: TIDAK terbukti, ditampilkan sebagai fakta) tampil di semua kartu terkuat saham &
+crypto dan di tabel radar: gerak 5 hari (IDX ±3%, crypto ±5%) vs rasio volume 5 hari ÷ 20 hari sebelumnya —
+naik + volume ≥ 1,5× · naik + volume < 0,8× · turun + volume ramai; plus volume hari hijau ÷ hari merah (10 hari). Di radar: naik + volume (ramai/sepi) 0 poin; turun + volume ramai −1 (belum diuji tersendiri). Crypto memakai candle
+harian spot Gate.io (candle hari berjalan dibuang). Forex tidak memakai volume (tidak ada volume terpusat).
+**Bukti & sumber**: di bawah setiap kartu terkuat ada panel 🔎 berisi arti tiap tanda, angka pendukung, **pengumuman
+resmi BEI yang menjadi bukti** (aksi korporasi / jejak backdoor, dengan link), berita (judul, sumber, waktu, link, tanda ⚠️
+penting) dan link sumber lain (profil BEI, CoinGecko, DefiLlama, futures Gate.io, Google News). Di kartu pilihan teruji &
+fundamental, berita diambil saat toggle "Tampilkan bukti, berita & sumber" dinyalakan. Ringkasan isi artikel tidak dibuat
+otomatis (butuh layanan AI).
+**🌏 Asing akumulasi** (`idx_flow.foreign_accumulation`; uji FOREIGN Des 2026: TIDAK terbukti → 0 poin): 7 hari bursa terakhir,
+asing beli bersih ≥ 5 hari DAN total ≥ 5% nilai transaksi 7 hari (data BEI Ringkasan Saham); kebalikannya ⚠️ asing
+distribusi. Gabungan semua akun asing (tidak per broker). Tampil di radar saham kecil (🌏 0 poin, ⚠️ distribusi −1; kolom "Asing 7h"),
+kartu Swing teruji IDX & fundamental, panel bukti (tabel harian beli/jual/bersih) dan Detail aset → Katalis. Angka
+dikunci untuk uji event di batch berikutnya.
+
+| Menu | Untuk apa | Status |
+|---|---|---|
+| **Ringkasan** | Titik mulai harian: kondisi global · Mode rilis · **Pilihan terkuat** (hanya saringan teruji) · arah tiap pasar | Teruji |
+| **Watchlist** | Skor saat disimpan vs sekarang · syarat naik kelas | Info |
+| **Detail aset** | Satu kode apa pun: konfluensi 4 pilar · chart · katalis · rencana & lot | Info |
+| **Saham IDX → ⚡ Swing teruji** | Saham besar, swing ±20 hari bursa: Analisa & bandingkan 6 langkah · Skor Kekuatan Q5 · peringkat cepat · peta sektor | Teruji |
+| **Saham IDX → 🏦 Investasi / fundamental** | Penyaring value bulanan–tahunan (laba, utang, PER/PBV vs sektor, dividen) | Belum teruji |
+| **Saham IDX → 🎯 Radar saham kecil** | Watchlist calon multibagger di luar 104 saham besar — untuk riset lanjut, bukan daftar beli | Belum teruji |
+| **Saham IDX → 🚀 IPO** | e-IPO BEI · checklist · riwayat IPO | Belum teruji |
+| **Crypto → ⚡ Swing & hold 60 hari** | Koin besar, swing ±20 hari / hold ±60 hari (uji pertama) · Skor Kekuatan | Teruji |
+| **Crypto → 🧬 Bedah koin** | Fundamental jangka panjang: valuasi vs sekategori, fees DefiLlama, FDV/unlock (ketik beberapa kode) | Belum teruji |
+| **Crypto → 🎯 Radar crypto** | Watchlist koin di luar daftar utama: fees naik, momentum, jauh dari ATH, risiko FDV | Belum teruji |
+| **Forex & emas → 📰 Main berita** | Masuk cepat sesudah rilis (jam pertama): banner rilis · uji per pair · tabel keyakinan | Teruji |
+| **Forex & emas → 🌊 Swing konteks** | COT · bank sentral · DXY & risiko · retail → 6 langkah per pair | Belum teruji |
+| **Forex & emas → 🥇 Panel emas CME** | COT hedge fund emas (CFTC) · basis futures vs MT · level opsi tempelan (digambar di chart XAUUSD) | Belum teruji |
+| **Alat** | Kalkulator lot · Kalender & bank sentral · Berita · Belajar | Info |
 | **Lab** | Hanya bila "Tampilkan menu Lab" di sidebar aktif: latih ulang & uji model |
 
 **Konfluensi** (`confluence.py`): porsi faktor berarah yang mendukung arah yang dinilai (Saham IDX & Crypto: beli; Forex: arah teknikal terkuat). 75+ "Searah kuat", 60–74 "Cukup searah", 41–59 "Campuran". Alat belajar & pemeriksaan — **belum teruji sebagai sinyal**; untuk memilih tetap pakai Skor Kekuatan.
@@ -293,6 +339,18 @@ python macro_sentiment_fetcher.py            # snapshot makro
 python score_model.py IDX100                 # latih & uji Skor Kekuatan IDX (104 saham); koin 76: lewat menu Lab (Universe Besar)
 python score_model.py CALIBRATE IDX CRYPTO   # peluang historis per kuintil untuk kartu Keputusan (bobot model tidak berubah)
 python edge_lab.py HORIZON IDX CRYPTO         # horizon pegang 20 vs 60 hari (konfirmasi Jan 2027)
+python edge_lab.py INSIDER-DATA / INSIDER     # direksi/komisaris membeli → event study (batch Jan 2027)
+python edge_lab.py EXIT IDX CRYPTO            # keluar lebih cepat bila skor jatuh ke Q1–Q2 (batch Jan 2027)
+python edge_lab.py INTRADAY                   # Skor Kekuatan crypto candle 4 jam, pegang ±1–2 hari (batch Jan 2027)
+python edge_lab.py MENU                       # batch menu Des 2026: COT→emas, radar crypto fees naik, radar saham kecil ≥50% dari puncak
+python edge_lab.py NEXT                       # batch berikutnya: 🌏 asing akumulasi (CI95) + konfirmasi volume Q5 (IDX & crypto)
+python edge_lab.py SQUEEZE                    # 🧨 short squeeze crypto: funding ≤ −0,03% & OI +20% → 5 hari (arsip futures data.binance.vision)
+python edge_lab.py SQUEEZE-OOS                # konfirmasi 'short berjejal → tertinggal 20 hari' di 2021-12…2023-12 (data belum dipakai); terbukti → tag ⚠️
+python news_lab.py SEQUENCE                   # rangkaian data: rilis searah data 14 hari sebelumnya (mata uang sama) lebih sering benar di jam pertama?
+python news_lab.py NEXT                       # tren pair 4 minggu vs arah rilis (TREND) + 'sell the news' FOMC dari yield 2 tahun FRED (FED)
+python news_lab.py SURPRISE                   # kejutan bisa ditebak sebelum rilis? (kejutan bulan lalu, ADP→NFP & PPI→CPI, siklus kenaikan Fed)
+python research.py PROBE                     # cek sumber riset (CoinGecko, DefiLlama, OECD, dividen Yahoo)
+python gold_cme.py PROBE                     # COT emas (CFTC) & harga futures GC
 python confluence_lab.py IDX                 # Konfluensi Lab (atau CRYPTO)
 python crypto_onchain.py TEST                # uji Coinbase premium & stablecoin (atau PROBE / SNAPSHOT)
 python timing_lab.py IDX                     # Timing Lab (atau CRYPTO)
@@ -309,6 +367,7 @@ python news_trends.py                        # tren tema & saham
 python forex_news_engine.py                  # kalender & bias mata uang
 python actuals_feed.py                       # cek pencocokan angka aktual (Investing.com)
 python news_lab.py RUN / XAU / PAIRS         # uji historis radar berita (Forex & emas) → .qp_cache/news_lab_pairs.json
+python news_lab.py CONFIDENCE                # keyakinan sesudah rilis: besar kejutan & data searah → banner rilis
 python cb_engine.py                          # bank sentral + peluang Fed
 ```
 
@@ -337,7 +396,7 @@ Urutan disarankan (±1–2 jam, sebagian besar menunggu unduhan):
 | 4 | Timing Lab | `timing_lab.py IDX` lalu `CRYPTO` | Pilihan SL (IDX 1,5×ATR, crypto 3×ATR). Bila berubah → ubah `plan_stop_atr_swing` / `plan_stop_atr_crypto` di `technical_engine.py` |
 | 5 | Regime Lab | `regime_lab.py IDX` lalu `CRYPTO` | Saat ini tidak ada aturan kas yang dipakai. Hanya dipakai bila LEBIH BAIK di dua pemeliharaan berturut-turut |
 | 6 | Konfluensi Lab | `confluence_lab.py IDX` lalu `CRYPTO` | Bila uji B (pemecah seri) lolos lagi → aturan "di antara ✅ Kandidat, pilih konfluensi ≥ median kandidat" boleh diwajibkan (ubah teks di `decision.py`) |
-| 7 | Horizon pegang | `edge_lab.py HORIZON IDX CRYPTO` | Crypto 60 hari masih LAYAK → hapus kata "uji pertama" di `STYLE_FIT` (`decision.py`). Gugur → hapus baris "Hold menengah 60 hari" dari `STYLE_FIT`. IDX 60 hari baru boleh ditambah bila LAYAK di dua pemeliharaan |
+| 7 | Edge Lab (horizon + batch ide baru) | `edge_lab.py HORIZON IDX CRYPTO`, `INSIDER-DATA` lalu `INSIDER`, `EXIT IDX CRYPTO`, `INTRADAY` | Ide baru: insider membeli (lolos → boleh jadi poin di Langkah Insider), keluar saat skor jatuh (LEBIH BAIK/MELINDUNGI → aturan jual di Rencana), crypto 4 jam (LAYAK → gaya "Cepat" crypto di `STYLE_FIT`). Hasil pertama yang lolos = "uji pertama". Crypto 60 hari masih LAYAK → hapus kata "uji pertama" di `STYLE_FIT` (`decision.py`). Gugur → hapus baris "Hold menengah 60 hari" dari `STYLE_FIT`. IDX 60 hari baru boleh ditambah bila LAYAK di dua pemeliharaan |
 | 8 | Aliran dana crypto | `crypto_onchain.py TEST` | Coinbase premium (bobot ½ sekarang): lolos → bobot penuh; gugur lagi → info saja. Jangan campur sumber data (kolom `src_gate` / `src_okx`) |
 | 9 | Perbarui angka di tampilan | `decision.py` (`STYLE_FIT`), tabel *Model & pengujian* di README, Panduan Pemakaian | Angka peluang (mis. 56% vs 44%) disalin dari hasil terbaru |
 | 10 | Jadwal tahun baru | `FOMC_DECISION_DATES` di `cb_engine.py` | Tambahkan tanggal FOMC tahun berikutnya dari federalreserve.gov |
@@ -357,7 +416,7 @@ Setelah selesai: ⟳ Refresh atau restart aplikasi, lalu cek satu saham dan satu
 
 ### File yang perlu dicadangkan
 
-`.qp_cache/score_v2.json` (model & kalibrasi), `edge_lab.json`, `watchlist.json`, `insider_notes.json`, folder
+`.qp_cache/score_v2.json` (model & kalibrasi), `edge_lab.json`, `watchlist.json`, `insider_notes.json`, `research/coin_notes.json`, folder
 `onchain/` (data harian whale/OI — tidak bisa diambil ulang) dan `fin/` (laporan BEI — bisa diunduh ulang, ±2 jam).
 Sisa isi `.qp_cache` boleh dihapus; akan dibuat ulang.
 

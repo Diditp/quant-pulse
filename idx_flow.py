@@ -215,6 +215,8 @@ def load_flow_history(start: date, end: Optional[date] = None,
     hist = hist[(hist["date"] >= pd.Timestamp(start)) & (hist["date"] <= pd.Timestamp(end))]
     px = hist["close"].where(hist["close"] > 0)
     hist["net_value"] = (hist["fbuy"].fillna(0) - hist["fsell"].fillna(0)) * px
+    hist["buy_value"] = hist["fbuy"].fillna(0) * px
+    hist["sell_value"] = hist["fsell"].fillna(0) * px
     idx_now = _read_index()
     trading_days = sum(1 for d in days if idx_now.get(d.isoformat(), 0) > 0)
     empty_days = sum(1 for d in days if idx_now.get(d.isoformat(), -1) == 0)
@@ -223,7 +225,7 @@ def load_flow_history(start: date, end: Optional[date] = None,
     if empty_days > 0.15 * max(1, len(days)):
         info["warning"] = (f"{empty_days} hari kerja tanpa data (libur bursa normalnya ±6%). Kemungkinan BEI "
                            "mengirim respons kosong — hapus folder .qp_cache/idx_flow untuk mengunduh ulang.")
-    return hist[["date", "code", "net_value", "value"]].reset_index(drop=True), info
+    return hist[["date", "code", "net_value", "value", "buy_value", "sell_value"]].reset_index(drop=True), info
 
 
 # =============================================================================
@@ -258,11 +260,53 @@ def flow_features(hist: pd.DataFrame, code: str) -> pd.DataFrame:
     return f.replace([np.inf, -np.inf], np.nan)
 
 
+# -----------------------------------------------------------------------------
+# AKUMULASI / DISTRIBUSI ASING (tag 🌏) — pra-registrasi 2026-12-07, BELUM teruji
+# -----------------------------------------------------------------------------
+# 7 hari bursa terakhir (yang ada transaksi): asing beli bersih ≥ 5 hari DAN total beli bersih ≥ 5% nilai transaksi
+# 7 hari → "akumulasi". Jual bersih ≥ 5 hari DAN total ≤ −5% → "distribusi". Angka dikunci sebelum diuji.
+# Catatan: gabungan SEMUA akun asing (tidak bisa dibedakan per broker, mis. AK/BK).
+FA_DAYS, FA_MIN_DAYS, FA_MIN_SHARE = 7, 5, 0.05
+
+
+def foreign_accumulation(hist: pd.DataFrame, code: str, asof: Optional[pd.Timestamp] = None) -> Optional[Dict[str, object]]:
+    """{state: 'akumulasi'|'distribusi'|None, pos, neg, net, value, share, days:[...]} atau None bila data < 7 hari."""
+    if hist is None or hist.empty:
+        return None
+    sub = hist[hist["code"] == code.upper().replace(".JK", "")]
+    if asof is not None:
+        sub = sub[sub["date"] <= asof]
+    sub = sub[sub["value"] > 0].sort_values("date").tail(FA_DAYS)
+    if len(sub) < FA_DAYS:
+        return None
+    net = sub["net_value"].astype(float)
+    val = float(sub["value"].sum())
+    pos, neg, tot = int((net > 0).sum()), int((net < 0).sum()), float(net.sum())
+    share = tot / val if val > 0 else 0.0
+    state = ("akumulasi" if pos >= FA_MIN_DAYS and share >= FA_MIN_SHARE else
+             "distribusi" if neg >= FA_MIN_DAYS and share <= -FA_MIN_SHARE else None)
+    days = [{"date": d.date().isoformat(), "buy": float(b) if "buy_value" in sub else None,
+             "sell": float(sl) if "sell_value" in sub else None, "net": float(n)}
+            for d, b, sl, n in zip(sub["date"], sub.get("buy_value", net * np.nan), sub.get("sell_value", net * np.nan), net)]
+    return {"state": state, "pos": pos, "neg": neg, "net": tot, "value": val, "share": share, "days": days[::-1]}
+
+
+def foreign_text(fa: Optional[Dict[str, object]]) -> str:
+    """Kalimat ringkas untuk kartu/bukti, mis. 'Asing beli bersih 6/7 hari · +Rp12,3 M (8% transaksi)'."""
+    if not fa:
+        return ""
+    net = float(fa["net"])
+    amt = f"{'+' if net >= 0 else '−'}Rp{abs(net) / 1e9:,.1f} M".replace(",", "X").replace(".", ",").replace("X", ".")
+    return (f"Asing beli bersih {fa['pos']}/{FA_DAYS} hari, jual bersih {fa['neg']}/{FA_DAYS} hari · total {amt} "
+            f"({float(fa['share']) * 100:+.0f}% transaksi 7 hari)")
+
+
 def flow_features_for(tickers: Sequence[str], hist: pd.DataFrame) -> Dict[str, pd.DataFrame]:
     return {t: flow_features(hist, t) for t in tickers}
 
 
-__all__ = ["FLOW_FEATURES", "load_flow_history", "flow_features", "flow_features_for", "fetch_day", "parse_summary"]
+__all__ = ["FLOW_FEATURES", "load_flow_history", "flow_features", "flow_features_for", "fetch_day", "parse_summary",
+           "foreign_accumulation", "foreign_text", "FA_DAYS"]
 
 
 if __name__ == "__main__":

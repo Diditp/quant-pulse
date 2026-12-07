@@ -123,7 +123,9 @@ STOCK_BASICS: List[Term] = [
          "(pajak, kebutuhan pribadi).",
          "Beli insider + harga di bawah harga beli mereka + katalis = thesis lebih kuat.",
          "Restrukturisasi grup, hibah, ESOP, repo bukan beli/jual pasar.",
-         "Langkah 1 Analisa — dibaca otomatis dari PDF BEI. Belum teruji.", ("aliran",)),
+         "Langkah 1 Analisa — dibaca otomatis dari PDF BEI. Uji 2026 (115 pembelian direksi/komisaris): saham "
+         "yang dibeli insider TIDAK bergerak lebih baik dari saham lain dalam 20–60 hari → info, bukan sinyal.",
+         ("aliran",)),
 ]
 
 # =============================================================================

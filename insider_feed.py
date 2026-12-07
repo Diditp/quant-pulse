@@ -132,6 +132,8 @@ _ROW = re.compile(
     r"^(?P<type>[A-Za-z]+)\s+(?P<repo>Ya|Tidak)\s+(?P<status>Tidak Langsung|Langsung)\s+(?P<rest>.*?)"
     r"(?P<qty>\d[\d.]*,\d+)\s+(?P<cls>[A-Za-z][A-Za-z ]*?)\s+(?P<price>\d[\d.]*,\d+)\s+"
     r"(?P<date>\d{1,2}-[A-Za-z]{3}-\d{4})(?:\s+(?P<purpose>.*))?$")
+_DATE_SPACES = re.compile(r"(\d{1,2})\s*-\s*([A-Za-z]{3})\s*-\s*(\d{4})")
+PARSER_V = 2                                   # naikkan bila parser berubah → hasil "gagal" lama dibaca ulang
 # Bukan transaksi pasar: restrukturisasi grup, pengalihan internal, hibah/waris, repo
 NON_MARKET = re.compile(r"penyederhanaan|restruktur|reorganisasi|internal|pengalihan|hibah|waris|inbreng|"
                         r"konversi|pemecahan|stock split|esop|msop|program kepemilikan|kompensasi|remunerasi|"
@@ -195,7 +197,8 @@ def parse_report(text: str) -> Optional[Dict[str, Any]]:
     vr_a = _num_id(_field(t, "Hak Suara Setelah Transaksi").replace("%", ""))
     trades = []
     for line in t.splitlines():
-        m = _ROW.match(" ".join(line.split()))
+        # pypdf kadang menyisipkan spasi di tanggal: "25- Mar- 2026" → "25-Mar-2026"
+        m = _ROW.match(_DATE_SPACES.sub(r"\1-\2-\3", " ".join(line.split())))
         if not m:
             continue
         kind = m.group("type").lower()
@@ -251,6 +254,22 @@ def _write_parsed(d: Dict[str, Any]) -> None:
         pass
 
 
+def read_url(url: str) -> Optional[Dict[str, Any]]:
+    """Unduh & baca satu PDF laporan kepemilikan. None = gagal unduh / respons bukan PDF (JANGAN disimpan sebagai
+    gagal permanen — biasanya pembatasan sementara BEI). {"ok": False, "pdf": True} = PDF tapi bukan formulir KSEI."""
+    try:
+        data = idx_client.get_bytes(url, referer=REFERER)
+    except Exception:  # noqa: BLE001
+        return None
+    if not data or data[:4] != b"%PDF":
+        return None
+    try:
+        rep = parse_report(_pdf_text(data))
+    except Exception:  # noqa: BLE001
+        rep = None
+    return {"ok": rep is not None, "pdf": True, "v": PARSER_V, "rep": rep, "at": date.today().isoformat()}
+
+
 def auto_notes(events: List[Any], max_new: int = 15) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """Catatan insider otomatis dari event INSIDER catalyst_engine (punya url lampiran). Hasil baca disimpan per url
     (.qp_cache/insider/parsed.json) → tiap PDF hanya diunduh sekali. Tidak raise."""
@@ -265,16 +284,15 @@ def auto_notes(events: List[Any], max_new: int = 15) -> Tuple[List[Dict[str, Any
             info["failed"] += 1
             continue
         hit = cache.get(url)
+        if hit is not None and not hit.get("ok") and hit.get("v") != PARSER_V:
+            hit = None                            # gagal dengan parser lama → baca ulang
         if hit is None:
             if new >= max_new:
                 info["pending"] += 1
                 continue
             new += 1
-            try:
-                data = idx_client.get_bytes(url, referer=REFERER)
-                rep = parse_report(_pdf_text(data)) if data[:4] == b"%PDF" else None
-                hit = {"ok": rep is not None, "rep": rep, "at": date.today().isoformat()}
-            except Exception as exc:  # noqa: BLE001 — coba lagi lain kali
+            hit = read_url(url)
+            if hit is None:                       # unduhan gagal / bukan PDF (mis. dibatasi BEI) → coba lagi lain kali
                 info["failed"] += 1
                 continue
             cache[url] = hit
@@ -310,5 +328,19 @@ if __name__ == "__main__":
         probe(args[1:] or DEFAULT_CODES)
     elif args and args[0].upper() == "TEST":
         _selftest()
+    elif args and args[0].upper() == "DEBUG":
+        # Simpan teks beberapa PDF KSEI yang gagal dibaca → .qp_cache/insider_debug/ (untuk memperbaiki parser)
+        out = PARSED_FILE.parent.parent / "insider_debug"
+        out.mkdir(parents=True, exist_ok=True)
+        bad = [u for u, v in _read_parsed().items() if "From_KSEI" in u and not v.get("ok")][: int(args[1]) if len(args) > 1 else 6]
+        for i, u in enumerate(bad, start=1):
+            try:
+                data = idx_client.get_bytes(u, referer=REFERER)
+                txt = _pdf_text(data) if data[:4] == b"%PDF" else f"<<bukan PDF: {data[:200]!r}>>"
+            except Exception as exc:  # noqa: BLE001
+                txt = f"<<gagal unduh: {exc}>>"
+            (out / f"bad_{i}.txt").write_text(u + "\n\n" + txt, encoding="utf-8")
+            print(f"{i}. {len(txt)} karakter · {u}")
+        print(f"Tersimpan di {out}")
     else:
         print(__doc__)
